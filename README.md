@@ -155,6 +155,27 @@ assert html_escape.encode_script_single_quoted_text("C:\\temp\\file").as_str()
   text without parsing full JavaScript/CSS grammars, and `encode_safe` is not a
   context-independent HTML sanitizer.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `html-escape` 0.3.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`6431639337228212910`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 316-html-escape Benchmark Workload (SIMD HTML Escaping & Complete HTML5 Entity Decoding)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.500 ms/call | 0.663 ms/call | **Blood 1.33× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1932 KiB | 2544 KiB | -24% |
+| **Native ELF binary** (stripped release) | 211.3 KiB | 493.7 KiB | -57% |
+| **Release build time** (cold) | 1.6s | 2.8s | 1.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.658 ms/call | 0.786 ms/call | **Blood 1.20× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 80.4 KiB / **38.4 KiB** | 89.1 KiB / 34.8 KiB | +11% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 67.3 KiB / **37.1 KiB** | 80.6 KiB / 34.1 KiB | +9% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0` (1.29s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.33× faster natively** (`0.500 ms` vs `0.663 ms`) and **Blood is 1.20× faster in WASM32** (+9% `Oz` gz), with `0 unsafe`, `caps: []`, -57% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Credits
 
 Licensed under the [MIT License](LICENSE). Semantics and entity dataset derived from
