@@ -1,0 +1,492 @@
+/// Comprehensive unit, upstream parity, exhaustive entity-table, SIMD boundary,
+/// script/style, and WHATWG tests for `html_escape`.
+namespace html_escape
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_feed(h0: u64, b: [u8]) -> u64 {
+    let p: u64 = 0x0100_0000_01b3u64
+    let h: u64 = (h0 ^ b.len()) * p
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * p
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// 1. HTML Entity Encoders (`html-escape 0.3.1` Parity)
+// ---------------------------------------------------------------------------
+
+test "encode_text_minimal_and_text" {
+    let v0: EscapedView = encode_text_minimal("plain text without special chars")
+    assert v0.is_borrowed()
+    assert v0.as_str() == "plain text without special chars"
+
+    let v1: EscapedView = encode_text_minimal("a > b && a < c")
+    assert v1.is_owned()
+    assert v1.as_str() == "a > b &amp;&amp; a &lt; c"
+
+    let v2: EscapedView = encode_text("a > b && a < c")
+    assert v2.is_owned()
+    assert v2.as_str() == "a &gt; b &amp;&amp; a &lt; c"
+
+    let v3: EscapedView = encode_text("hello \"world\" 'ok' /path")
+    assert v3.is_borrowed()
+    assert v3.as_str() == "hello \"world\" 'ok' /path"
+
+    let empty: EscapedView = encode_text("")
+    assert empty.is_borrowed()
+    assert empty.is_empty()
+}
+
+test "encode_attribute_and_safe_variants" {
+    let src: str = "<a href=\"/x?a=1&b=2\" title='it's'>ok</a>"
+
+    assert encode_double_quoted_attribute(src).as_str()
+        == "&lt;a href=&quot;/x?a=1&amp;b=2&quot; title='it's'&gt;ok&lt;/a&gt;"
+    assert encode_single_quoted_attribute(src).as_str()
+        == "&lt;a href=\"/x?a=1&amp;b=2\" title=&#x27;it&#x27;s&#x27;&gt;ok&lt;/a&gt;"
+    assert encode_quoted_attribute(src).as_str()
+        == "&lt;a href=&quot;/x?a=1&amp;b=2&quot; title=&#x27;it&#x27;s&#x27;&gt;ok&lt;/a&gt;"
+    assert encode_safe(src).as_str()
+        == "&lt;a href=&quot;&#x2F;x?a=1&amp;b=2&quot; title=&#x27;it&#x27;s&#x27;&gt;ok&lt;&#x2F;a&gt;"
+
+    // Verify Borrowed fast paths when only excluded chars are present
+    assert encode_double_quoted_attribute("it's /fine").is_borrowed()
+    assert encode_single_quoted_attribute("say \"hi\" /fine").is_borrowed()
+    assert encode_quoted_attribute("slash/only/ok").is_borrowed()
+    assert encode_safe("plain_ascii_0123456789_utf8_café").is_borrowed()
+}
+
+test "encode_unquoted_attribute_parity" {
+    // Upstream README example
+    assert encode_unquoted_attribute("Hello world!").as_str() == "Hello&#x20;world&#x21;"
+    assert encode_unquoted_attribute("abcXYZ0129").is_borrowed()
+    assert encode_unquoted_attribute("café日本語").is_borrowed()
+    assert encode_unquoted_attribute("&<>\"'/ ").as_str() == "&amp;&lt;&gt;&quot;&#x27;&#x2F;&#x20;"
+
+    // Verify control bytes including NUL format as uppercase 2-digit hex
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_byte(0u8)
+    raw.push_byte(9u8)
+    raw.push_byte(0x0Au8)
+    raw.push_byte(0x7Fu8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_unquoted_attribute_bytes_into(raw.view_of(), mut out)
+    assert out.view_of() == b"&#x00;&#x09;&#x0A;&#x7F;"
+}
+
+test "encode_into_and_to_slice_and_write_error" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("<input value=")
+    encode_unquoted_attribute_into("Hello world!", mut out)
+    out.push_str(" placeholder=\"")
+    encode_double_quoted_attribute_into("The default value is \"Hello world!\".", mut out)
+    out.push_str("\"/><script>alert('")
+    encode_script_single_quoted_text_into("<script>'s end tag is </script>", mut out)
+    out.push_str("');</script>")
+    assert out.into_str_lossy()
+        == "<input value=Hello&#x20;world&#x21; placeholder=\"The default value is &quot;Hello world!&quot;.\"/><script>alert('\\x3Cscript>\\'s end tag is \\x3C/script>');</script>"
+
+    // Slice writers & BufferTooSmall error
+    let dst: [u8; 64] = [0u8; 64]
+    let n1: u64 = encode_safe_to_slice("a<b/c", mut dst) ?? 0u64
+    assert dst[0u64..n1] == b"a&lt;b&#x2F;c"
+
+    let n2: u64 = encode_unquoted_attribute_to_slice("a b!", mut dst) ?? 0u64
+    assert dst[0u64..n2] == b"a&#x20;b&#x21;"
+
+    let tiny: [u8; 4] = [0u8; 4]
+    let err_seen: bool = false
+    let _ = encode_text_to_slice("a&b", mut tiny) catch {
+        WriteError.BufferTooSmall { needed, available } => {
+            assert needed > available
+            assert available == 4u64
+            err_seen = true
+            0u64
+        },
+    }
+    assert err_seen
+    let msg: str = WriteError.BufferTooSmall { needed: 7u64, available: 4u64 }.message()
+    assert msg == "output buffer too small: needed 7, available 4"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exhaustive Verification of ALL 2,125 WHATWG HTML5 Named Entities
+// ---------------------------------------------------------------------------
+
+test "exhaustive_all_2125_named_entities_and_golden_digest" {
+    assert NAMED_ENTITY_COUNT == 2125u64
+    assert named_entity_name_at(NAMED_ENTITY_COUNT) is .None
+    assert named_entity_value_at(NAMED_ENTITY_COUNT) is .None
+
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let multi_cp_count: u64 = 0u64
+    let dec_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let inp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+
+    let i: u64 = 0u64
+    while i < NAMED_ENTITY_COUNT {
+        let .Some(name) = named_entity_name_at(i) else {
+            assert false
+            return
+        }
+        let .Some(val) = named_entity_value_at(i) else {
+            assert false
+            return
+        }
+
+        // O(1) hash lookup must agree with table entry
+        let .Some(looked) = lookup_named_entity(name) else {
+            assert false
+            return
+        }
+        assert looked == val
+
+        // Full decoder must decode `&$name;` to exact `val`
+        inp_buf.clear()
+        inp_buf.push_byte(0x26u8)
+        inp_buf.push_str(name)
+        inp_buf.push_byte(0x3Bu8)
+        dec_buf.clear()
+        decode_html_entities_bytes_into(inp_buf.view_of(), mut dec_buf)
+        let vb: [u8] = val
+        assert dec_buf.view_of() == vb
+
+        // Count multi-codepoint entities (should be exact 93)
+        let cps: u64 = 0u64
+        for _ in val.chars() {
+            cps += 1u64
+        }
+        if cps > 1u64 {
+            multi_cp_count += 1u64
+        }
+
+        h = fnv_feed(h, name)
+        h = fnv_feed(h, val)
+        i += 1u64
+    }
+
+    assert multi_cp_count == 93u64
+    // Golden FNV-1a 64-bit digest independently computed from upstream `tables.rs`
+    assert h == 0x132e157a10e933e7u64
+
+    // Spot-check notable single- and multi-code-point + max-length entities
+    assert decode_html_entities("&NotEqualTilde;").as_str() == "\u{2242}\u{0338}"
+    assert decode_html_entities("&acE;").as_str() == "\u{223E}\u{0333}"
+    assert decode_html_entities("&CounterClockwiseContourIntegral;").as_str() == "\u{2233}"
+    assert decode_html_entities("&AMP;&COPY;&REG;&nbsp;&mdash;&euro;").as_str()
+        == "&\u{00A9}\u{00AE}\u{00A0}\u{2014}\u{20AC}"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Strict Numeric, Legacy, Double-Encoded, and Malformed Entity Decoding
+// ---------------------------------------------------------------------------
+
+test "decode_html_entities_numeric_and_edge_cases" {
+    // Upstream README example
+    assert decode_html_entities("Hello&#x20;world&#x21;").as_str() == "Hello world!"
+
+    // Decimal & hex valid characters including leading zeros and astral emoji
+    assert decode_html_entities("&#65;&#00000000000000000066;&#x43;&#X00000044;").as_str() == "ABCD"
+    assert decode_html_entities("&#x1F600;&#X1f680;&#128512;").as_str() == "\u{1F600}\u{1F680}\u{1F600}"
+    assert decode_html_entities("&#55295;&#57344;&#1114111;").as_str() == "\u{D7FF}\u{E000}\u{10FFFF}"
+
+    // Allowed C0 whitespace: \t (9), \n (10), \x0C (12), \r (13)
+    assert decode_html_entities("&#9;&#10;&#12;&#13;&#x9;&#xA;&#x0c;&#x0D;").as_str()
+        == "\t\n\u{000C}\r\t\n\u{000C}\r"
+
+    // Disallowed NUL and non-whitespace C0 controls remain unchanged (exact html-escape 0.3.1!)
+    assert decode_html_entities("&#0;&#1;&#8;&#11;&#14;&#31;&#x00;&#x0B;&#x1F;").is_borrowed()
+
+    // Surrogates and out-of-range code points remain unchanged
+    assert decode_html_entities("&#55296;&#57343;&#xD800;&#xDFFF;&#1114112;&#x110000;&#999999999999;&#xFFFFFFFFF;").is_borrowed()
+
+    // Leading signs, empty digits, non-digits remain unchanged
+    assert decode_html_entities("&#+65;&#-65;&#x+41;&#;&#x;&#X;&;&;").is_borrowed()
+
+    // C1 code points (0x80..=0x9F) decode as direct Unicode scalar values in strict mode
+    assert decode_html_entities("&#128;&#x80;&#x9F;").as_str() == "\u{0080}\u{0080}\u{009F}"
+
+    // Semicolon-less legacy entities are NOT decoded in strict `decode_html_entities`
+    assert decode_html_entities("&amp &copy &reg &lt &gt &quot").is_borrowed()
+
+    // Double-encoded entities decode only one layer
+    assert decode_html_entities("&amp;lt;&amp;amp;&amp;#65;").as_str() == "&lt;&amp;&#65;"
+
+    // Consecutive ampersands and unknown entities followed by valid entities
+    assert decode_html_entities("&&amp;").as_str() == "&&"
+    assert decode_html_entities("&&&lt;").as_str() == "&&<"
+    assert decode_html_entities("&unknown; &amp; &foo &gt; &a; &TooLongEntityNamePast31CharactersHere;").as_str()
+        == "&unknown; & &foo > &a; &TooLongEntityNamePast31CharactersHere;"
+    assert decode_html_entities("trailing &").is_borrowed()
+    assert decode_html_entities("trailing &#").is_borrowed()
+    assert decode_html_entities("trailing &#x").is_borrowed()
+}
+
+// ---------------------------------------------------------------------------
+// 4. `<script>` and `<style>` Element & Quoted-Text Encoders / Decoders
+// ---------------------------------------------------------------------------
+
+test "script_and_style_whole_element_parity" {
+    // Script encode & decode
+    assert encode_script("alert(1);").is_borrowed()
+    assert encode_script("alert('</script>');").as_str() == "alert('<\\/script>');"
+    assert encode_script("alert('</SCRIPT >');").as_str() == "alert('<\\/SCRIPT >');"
+    assert encode_script("alert('</ScRiPt/x>');").as_str() == "alert('<\\/ScRiPt/x>');"
+    assert encode_script("<!-- comment -->").as_str() == "<\\!-- comment -->"
+    assert encode_script("<!--<!--").as_str() == "<\\!--<\\!--"
+    // Unfinished `</script` at EOF is escaped
+    assert encode_script("x</script").as_str() == "x<\\/script"
+    assert encode_script("x</scriptx>").is_borrowed()
+    assert encode_script("</script</script>").as_str() == "</script<\\/script>"
+    assert encode_script("<</script>").as_str() == "<<\\/script>"
+
+    assert decode_script("alert('<script><\\/script>');").as_str() == "alert('<script></script>');"
+    assert decode_script("<\\!-- hi").as_str() == "<!-- hi"
+    assert decode_script("x<\\/script").as_str() == "x</script"
+    assert decode_script("<<\\/script>").as_str() == "<</script>"
+    assert decode_script("plain js").is_borrowed()
+
+    // Style encode & decode
+    assert encode_style("body { color: red; }").is_borrowed()
+    assert encode_style("body { content: '</style>'; }").as_str() == "body { content: '<\\/style>'; }"
+    assert encode_style("x</STYLE\t>").as_str() == "x<\\/STYLE\t>"
+    assert encode_style("x</style").as_str() == "x<\\/style"
+    assert encode_style("x</stylex>").is_borrowed()
+    assert encode_style("<!-- css -->").as_str() == "<\\!-- css -->"
+
+    assert decode_style("body { content: '<\\/style>'; }").as_str() == "body { content: '</style>'; }"
+    assert decode_style("x<\\/style").as_str() == "x</style"
+    assert decode_style("<\\!-- css").as_str() == "<!-- css"
+    assert decode_style("plain css").is_borrowed()
+}
+
+test "script_and_style_quoted_text_parity" {
+    // Upstream README examples
+    let path: str = "C:\\temp\\file"
+    assert encode_script_single_quoted_text(path).as_str() == "C:\\\\temp\\\\file"
+    assert decode_script_single_quoted_text("C:\\\\temp\\\\file").as_str() == path
+    assert decode_script_single_quoted_text("\\x0A").as_str() == "\n"
+    assert decode_script_single_quoted_text("\\\\x0A").as_str() == "\\x0A"
+
+    // Lowercase hex `\x0a` is NOT decoded (matches html-escape 0.3.1!)
+    assert decode_script_single_quoted_text("\\x0a").is_borrowed()
+
+    // JS U+2028 / U+2029 escaping & decoding, while non-LS 0xE2 UTF-8 ('€') stays Borrowed!
+    assert encode_script_quoted_text("price: 10€").is_borrowed()
+    let ls_ps: str = "a\u{2028}b\u{2029}c'\"<"
+    let enc_js: str = encode_script_quoted_text(ls_ps).into_str()
+    assert enc_js == "a\\u2028b\\u2029c\\'\\\"\\x3C"
+    assert decode_script_quoted_text(enc_js).as_str() == ls_ps
+
+    // Single vs double quote selectivity
+    assert encode_script_single_quoted_text("say \"hi\"").is_borrowed()
+    assert encode_script_double_quoted_text("it's ok").is_borrowed()
+    assert encode_script_double_quoted_text("say \"hi\"").as_str() == "say \\\"hi\\\""
+
+    // Legacy `<\!--` and `<\/script>` in quoted script decode
+    assert decode_script_single_quoted_text("<\\/script> <\\!--").as_str() == "</script> <!--"
+    assert decode_style_single_quoted_text("<\\/style> <\\!--").as_str() == "</style> <!--"
+
+    // CSS quoted text: `<` -> `\3C `, C0 -> `\HH `, NUL -> U+FFFD!
+    let css_src: str = "a<b\nc'\"\\"
+    let enc_css: str = encode_style_quoted_text(css_src).into_str()
+    assert enc_css == "a\\3C b\\0A c\\'\\\"\\\\"
+    assert decode_style_quoted_text(enc_css).as_str() == css_src
+    // Trailing input space after escape is preserved!
+    assert decode_style_single_quoted_text("\\3C  next").as_str() == "< next"
+    // CSS NUL -> U+FFFD
+    let nul_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("x")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("y")
+    let nul_str: str = nul_bytes.into_str_lossy()
+    assert encode_style_single_quoted_text(nul_str).as_str() == "x\u{FFFD}y"
+    // CSS `\00 ` is NOT decoded (matches html-escape 0.3.1!)
+    assert decode_style_single_quoted_text("\\00 ").is_borrowed()
+
+    // Explicit double-quoted and single-quoted decoders + `_into` variants
+    assert decode_script_double_quoted_text("a\\\"b\\'c\\x3C").as_str() == "a\"b\\'c<"
+    assert decode_style_double_quoted_text("a\\\"b\\'c\\3C ").as_str() == "a\"b\\'c<"
+    assert encode_style_double_quoted_text("a\"b'c").as_str() == "a\\\"b'c"
+    assert encode_style_single_quoted_text("a\"b'c").as_str() == "a\"b\\'c"
+
+    // EscapedView Eq (`Borrowed == Owned` when text matches) and Show
+    let ev_b: EscapedView = encode_text("hello")
+    let ev_o: EscapedView = decode_html_entities("h&#x65;llo")
+    assert ev_b.is_borrowed()
+    assert ev_o.is_owned()
+    assert ev_b == ev_o
+    assert "$ev_b" == "hello"
+    assert "$ev_o" == "hello"
+}
+
+test "script_and_style_all_tag_terminators" {
+    // Test all HTML5 tag-name delimiters recognized by html-escape 0.3.1:
+    // '/', '>', 9..=13 (\t, \n, \x0B, \x0C, \r), 28..=32 (\x1C..\x1F, ' ')
+    let terms: [u8; 12] = [0x2Fu8, 0x3Eu8, 9u8, 10u8, 11u8, 12u8, 13u8, 28u8, 29u8, 30u8, 31u8, 32u8]
+    let i: u64 = 0u64
+    let inp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let enc_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let dec_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    while i < 12u64 {
+        let tb: u8 = terms[i]
+
+        // </script<term>
+        inp.clear()
+        inp.push_str("</script")
+        inp.push_byte(tb)
+        enc_out.clear()
+        encode_script_bytes_into(inp.view_of(), mut enc_out)
+        assert enc_out.len() == inp.len() + 1u64
+        assert enc_out.byte(1u64) == 0x5Cu8
+        dec_out.clear()
+        decode_script_bytes_into(enc_out.view_of(), mut dec_out)
+        assert dec_out.view_of() == inp.view_of()
+
+        // </style<term>
+        inp.clear()
+        inp.push_str("</style")
+        inp.push_byte(tb)
+        enc_out.clear()
+        encode_style_bytes_into(inp.view_of(), mut enc_out)
+        assert enc_out.len() == inp.len() + 1u64
+        assert enc_out.byte(1u64) == 0x5Cu8
+        dec_out.clear()
+        decode_style_bytes_into(enc_out.view_of(), mut dec_out)
+        assert dec_out.view_of() == inp.view_of()
+
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Optional WHATWG Browser-Spec Decoder (Legacy + Windows-1252 C1 Table)
+// ---------------------------------------------------------------------------
+
+test "whatwg_windows1252_c1_and_106_legacy_entities" {
+    // Verify all 32 Windows-1252 C1 replacements (0x80..=0x9F)
+    assert whatwg_numeric_replacement(0x80u32) == 0x20ACu32 // €
+    assert whatwg_numeric_replacement(0x81u32) == 0x0081u32 // unchanged
+    assert whatwg_numeric_replacement(0x82u32) == 0x201Au32 // ‚
+    assert whatwg_numeric_replacement(0x83u32) == 0x0192u32 // ƒ
+    assert whatwg_numeric_replacement(0x85u32) == 0x2026u32 // …
+    assert whatwg_numeric_replacement(0x8Du32) == 0x008Du32 // unchanged
+    assert whatwg_numeric_replacement(0x8Fu32) == 0x008Fu32 // unchanged
+    assert whatwg_numeric_replacement(0x90u32) == 0x0090u32 // unchanged
+    assert whatwg_numeric_replacement(0x96u32) == 0x2013u32 // –
+    assert whatwg_numeric_replacement(0x97u32) == 0x2014u32 // —
+    assert whatwg_numeric_replacement(0x99u32) == 0x2122u32 // ™
+    assert whatwg_numeric_replacement(0x9Du32) == 0x009Du32 // unchanged
+    assert whatwg_numeric_replacement(0x9Fu32) == 0x0178u32 // Ÿ
+    // NUL, surrogates, >0x10FFFF -> U+FFFD
+    assert whatwg_numeric_replacement(0u32) == 0xFFFDu32
+    assert whatwg_numeric_replacement(0xD800u32) == 0xFFFDu32
+    assert whatwg_numeric_replacement(0xDFFFu32) == 0xFFFDu32
+    assert whatwg_numeric_replacement(0x110000u32) == 0xFFFDu32
+
+    // End-to-end WHATWG decoding
+    assert decode_html_entities_whatwg("&#128; &#x97; &#0; &#xD800; &#x110000; &#65").as_str()
+        == "\u{20AC} \u{2014} \u{FFFD} \u{FFFD} \u{FFFD} A"
+
+    // Legacy semicolon-less entities in Data vs Attribute context (WHATWG §13.2.5.73)
+    assert decode_html_entities_whatwg("&amp &copy &reg &lt &gt &quot").as_str()
+        == "& \u{00A9} \u{00AE} < > \""
+    assert decode_html_entities_whatwg("&notit; &notin;").as_str() == "\u{00AC}it; \u{2209}"
+    assert decode_html_entities_whatwg_in("?a=1&copy=2&reg3=4&copy;", .Attribute).as_str()
+        == "?a=1&copy=2&reg3=4\u{00A9}"
+    assert decode_html_entities_whatwg_in("?a=1&copy&reg ", .Attribute).as_str()
+        == "?a=1\u{00A9}\u{00AE} "
+
+    // Exhaustively verify all 106 legacy semicolon-less entities against golden digest
+    let legacy_cnt: u64 = 0u64
+    let lh: u64 = 0xcbf2_9ce4_8422_2325u64
+    let inp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < NAMED_ENTITY_COUNT {
+        if is_legacy_no_semi_id(i) {
+            let .Some(name) = named_entity_name_at(i) else { assert false; return }
+            let .Some(val) = named_entity_value_at(i) else { assert false; return }
+            inp.clear()
+            inp.push_byte(0x26u8)
+            inp.push_str(name)
+            out.clear()
+            decode_html_entities_whatwg_bytes_into(inp.view_of(), .Data, mut out)
+            let vb: [u8] = val
+            assert out.view_of() == vb
+            lh = fnv_feed(lh, name)
+            lh = fnv_feed(lh, val)
+            legacy_cnt += 1u64
+        }
+        i += 1u64
+    }
+    assert legacy_cnt == LEGACY_NO_SEMI_COUNT
+    assert lh == 0xd37792324f1b4070u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. SIMD Boundary Offset Sweep (`0..=130`)
+// ---------------------------------------------------------------------------
+
+test "simd_boundary_offsets_0_to_130" {
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+
+    let len: u64 = 0u64
+    while len <= 130u64 {
+        // 1. Clean alphanumeric string of length `len`: every encoder & decoder returns Borrowed!
+        prefix.clear()
+        let k: u64 = 0u64
+        while k < len {
+            prefix.push_byte(0x61u8 + (k % 26u64).to_u8())
+            k += 1u64
+        }
+        let clean: str = prefix.to_str() ?? ""
+        assert encode_text_minimal(clean).is_borrowed()
+        assert encode_text(clean).is_borrowed()
+        assert encode_double_quoted_attribute(clean).is_borrowed()
+        assert encode_single_quoted_attribute(clean).is_borrowed()
+        assert encode_quoted_attribute(clean).is_borrowed()
+        assert encode_safe(clean).is_borrowed()
+        assert encode_unquoted_attribute(clean).is_borrowed()
+        assert encode_script(clean).is_borrowed()
+        assert encode_style(clean).is_borrowed()
+        assert encode_script_quoted_text(clean).is_borrowed()
+        assert encode_style_quoted_text(clean).is_borrowed()
+        assert decode_html_entities(clean).is_borrowed()
+        assert decode_html_entities_whatwg(clean).is_borrowed()
+
+        // 2. Place special character at exact offset `len` (plus 3-byte trailing tail)
+        //    to exercise every SIMD vector alignment and overlapping tail load!
+        let s_safe: str = "$clean/end"
+        assert encode_safe(s_safe).as_str() == "$clean&#x2F;end"
+        assert encode_quoted_attribute(s_safe).is_borrowed()
+
+        let s_dq: str = "$clean\"end"
+        assert encode_double_quoted_attribute(s_dq).as_str() == "$clean&quot;end"
+
+        let s_sq: str = "$clean'end"
+        assert encode_single_quoted_attribute(s_sq).as_str() == "$clean&#x27;end"
+
+        let s_unq: str = "$clean!end"
+        assert encode_unquoted_attribute(s_unq).as_str() == "$clean&#x21;end"
+
+        let s_ent: str = "$clean&lt;end"
+        assert decode_html_entities(s_ent).as_str() == "$clean<end"
+        out.clear()
+        decode_html_entities_into(s_ent, mut out)
+        let want_ent: str = "$clean<end"
+        let wb: [u8] = want_ent
+        assert out.view_of() == wb
+
+        let s_js: str = "$clean<end"
+        assert encode_script_quoted_text(s_js).as_str() == "$clean\\x3Cend"
+
+        len += 1u64
+    }
+}

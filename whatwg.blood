@@ -1,0 +1,267 @@
+/// Optional full WHATWG HTML5 §13.2.5.72-§13.2.5.80 browser-tokenizer entity decoder.
+///
+/// While `decode_html_entities` provides exact 100% parity with `html-escape 0.3.1`
+/// (strict `;`-terminated entities, no C1 replacement), `decode_html_entities_whatwg`
+/// implements full HTML5 browser character reference resolution:
+/// - All 2,125 semicolon-terminated named character references.
+/// - All 106 legacy semicolon-less named character references (`&amp`, `&copy`, `&reg`,
+///   `&lt`, `&gt`, `&quot`, `&nbsp`, ..., `&yuml`) with longest-prefix matching and
+///   optional WHATWG §13.2.5.73 `.Attribute` context protection (`=` / ASCII alphanumeric).
+/// - Decimal (`&#...`) and hexadecimal (`&#x...` / `&#X...`) numeric references with
+///   optional trailing `;`, `U+FFFD` replacement for NUL (`0x00`), surrogates
+///   (`0xD800..=0xDFFF`), and out-of-range values (`> 0x10FFFF`), plus the exact
+///   32-entry WHATWG Windows-1252 C1 replacement table (`0x80..=0x9F`).
+namespace html_escape
+
+/// Exact WHATWG HTML5 §13.2.5.80 numeric character reference replacement table for
+/// C1 control code points `0x80..=0x9F` (Windows-1252 mapping).
+///
+/// Undefined Windows-1252 positions (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`) map to
+/// themselves unchanged per the WHATWG HTML Living Standard.
+priv const WINDOWS_1252_C1_TABLE: [u32; 32] = [
+    0x20ACu32, // 0x80 -> EURO SIGN (€)
+    0x0081u32, // 0x81 -> unchanged
+    0x201Au32, // 0x82 -> SINGLE LOW-9 QUOTATION MARK (‚)
+    0x0192u32, // 0x83 -> LATIN SMALL LETTER F WITH HOOK (ƒ)
+    0x201Eu32, // 0x84 -> DOUBLE LOW-9 QUOTATION MARK („)
+    0x2026u32, // 0x85 -> HORIZONTAL ELLIPSIS (…)
+    0x2020u32, // 0x86 -> DAGGER (†)
+    0x2021u32, // 0x87 -> DOUBLE DAGGER (‡)
+    0x02C6u32, // 0x88 -> MODIFIER LETTER CIRCUMFLEX ACCENT (ˆ)
+    0x2030u32, // 0x89 -> PER MILLE SIGN (‰)
+    0x0160u32, // 0x8A -> LATIN CAPITAL LETTER S WITH CARON (Š)
+    0x2039u32, // 0x8B -> SINGLE LEFT-POINTING ANGLE QUOTATION MARK (‹)
+    0x0152u32, // 0x8C -> LATIN CAPITAL LIGATURE OE (Œ)
+    0x008Du32, // 0x8D -> unchanged
+    0x017Du32, // 0x8E -> LATIN CAPITAL LETTER Z WITH CARON (Ž)
+    0x008Fu32, // 0x8F -> unchanged
+    0x0090u32, // 0x90 -> unchanged
+    0x2018u32, // 0x91 -> LEFT SINGLE QUOTATION MARK (‘)
+    0x2019u32, // 0x92 -> RIGHT SINGLE QUOTATION MARK (’)
+    0x201Cu32, // 0x93 -> LEFT DOUBLE QUOTATION MARK (“)
+    0x201Du32, // 0x94 -> RIGHT DOUBLE QUOTATION MARK (”)
+    0x2022u32, // 0x95 -> BULLET (•)
+    0x2013u32, // 0x96 -> EN DASH (–)
+    0x2014u32, // 0x97 -> EM DASH (—)
+    0x02DCu32, // 0x98 -> SMALL TILDE (˜)
+    0x2122u32, // 0x99 -> TRADE MARK SIGN (™)
+    0x0161u32, // 0x9A -> LATIN SMALL LETTER S WITH CARON (š)
+    0x203Au32, // 0x9B -> SINGLE RIGHT-POINTING ANGLE QUOTATION MARK (›)
+    0x0153u32, // 0x9C -> LATIN SMALL LIGATURE OE (œ)
+    0x009Du32, // 0x9D -> unchanged
+    0x017Eu32, // 0x9E -> LATIN SMALL LETTER Z WITH CARON (ž)
+    0x0178u32, // 0x9F -> LATIN CAPITAL LETTER Y WITH DIAERESIS (Ÿ)
+]
+
+/// Map a parsed numeric character reference code point through WHATWG HTML5 §13.2.5.80:
+/// - `0x00`, surrogates `0xD800..=0xDFFF`, and `> 0x10FFFF` -> `U+FFFD`.
+/// - `0x80..=0x9F` -> exact Windows-1252 C1 replacement.
+/// - All other valid Unicode scalar values -> unchanged.
+@inline(always)
+pub fn whatwg_numeric_replacement(cp: u32) -> u32 {
+    if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return 0xFFFDu32
+    }
+    if cp >= 0x80u32 && cp <= 0x9Fu32 {
+        return WINDOWS_1252_C1_TABLE[(cp - 0x80u32).to_u64()]
+    }
+    cp
+}
+
+@inline(always)
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+@inline
+priv fn try_parse_whatwg_numeric(bs: [u8], amp_pos: u64) -> Option<FoundEntity> {
+    let n: u64 = bs.len()
+    let p: u64 = amp_pos + 2u64 // right after "&#"
+    if p >= n {
+        return .None
+    }
+    let is_hex: bool = bs[p] == 0x78u8 || bs[p] == 0x58u8
+    if is_hex {
+        p += 1u64
+        if p >= n {
+            return .None
+        }
+        let d0: u32 = hex_val_any_case(bs[p])
+        if d0 > 15u32 {
+            return .None
+        }
+        let acc: u32 = d0
+        p += 1u64
+        while p < n {
+            let d: u32 = hex_val_any_case(bs[p])
+            if d > 15u32 {
+                break
+            }
+            if acc <= 0x10FFFFu32 {
+                acc = (acc << 4u32) | d
+            }
+            p += 1u64
+        }
+        let end: u64 = if p < n && bs[p] == 0x3Bu8 { p + 1u64 } else { p }
+        .Some(FoundEntity { start: amp_pos, end, val: .Scalar(whatwg_numeric_replacement(acc)) })
+    } else {
+        let b0: u8 = bs[p]
+        if b0 < 0x30u8 || b0 > 0x39u8 {
+            return .None
+        }
+        let acc: u32 = (b0 - 0x30u8).to_u32()
+        p += 1u64
+        while p < n {
+            let b: u8 = bs[p]
+            if b < 0x30u8 || b > 0x39u8 {
+                break
+            }
+            if acc <= 0x10FFFFu32 {
+                acc = acc * 10u32 + (b - 0x30u8).to_u32()
+            }
+            p += 1u64
+        }
+        let end: u64 = if p < n && bs[p] == 0x3Bu8 { p + 1u64 } else { p }
+        .Some(FoundEntity { start: amp_pos, end, val: .Scalar(whatwg_numeric_replacement(acc)) })
+    }
+}
+
+@inline
+priv fn try_parse_whatwg_named(bs: [u8], amp_pos: u64, ctx: WhatwgContext) -> Option<FoundEntity> {
+    let n: u64 = bs.len()
+    let name_start: u64 = amp_pos + 1u64
+    let rem: u64 = n - name_start
+    if rem < MIN_ENTITY_NAME_LEN {
+        return .None
+    }
+    // Scan maximal ASCII alphanumeric prefix (up to MAX_ENTITY_NAME_LEN = 31).
+    let max_scan: u64 = if rem < MAX_ENTITY_NAME_LEN { rem } else { MAX_ENTITY_NAME_LEN }
+    let alnum_len: u64 = 0u64
+    while alnum_len < max_scan && is_ascii_alnum(bs[name_start + alnum_len]) {
+        alnum_len += 1u64
+    }
+    if alnum_len < MIN_ENTITY_NAME_LEN {
+        return .None
+    }
+    // 1. Exact semicolon-terminated named entity (all 2,125 WHATWG entries).
+    let semi_pos: u64 = name_start + alnum_len
+    if semi_pos < n && bs[semi_pos] == 0x3Bu8 {
+        if decode_named_val(bs[name_start..semi_pos]) is .Some(v) {
+            return .Some(FoundEntity { start: amp_pos, end: semi_pos + 1u64, val: v })
+        }
+    }
+    // 2. Longest-match legacy semicolon-less entity (all 106 WHATWG entries, max len 6).
+    let try_len: u64 = if alnum_len < MAX_LEGACY_NO_SEMI_LEN { alnum_len } else { MAX_LEGACY_NO_SEMI_LEN }
+    while try_len >= MIN_ENTITY_NAME_LEN {
+        let id: u64 = lookup_named_entity_id(bs[name_start..name_start + try_len])
+        if id != ENTITY_NOT_FOUND && is_legacy_no_semi_id(id) {
+            let end_pos: u64 = name_start + try_len
+            // WHATWG §13.2.5.73: in Attribute context, do not expand if followed by `=` or ASCII alphanumeric.
+            if ctx is .Attribute && end_pos < n {
+                let next_b: u8 = bs[end_pos]
+                if next_b == 0x3Du8 || is_ascii_alnum(next_b) {
+                    return .None
+                }
+            }
+            let span: u64 = entity_val_span_unchecked(id)
+            return .Some(FoundEntity {
+                start: amp_pos,
+                end: end_pos,
+                val: .PoolSpan { vstart: span >> 32u64, vend: span & 0xFFFFu64 },
+            })
+        }
+        try_len -= 1u64
+    }
+    .None
+}
+
+@inline
+priv fn find_whatwg_entity(bs: [u8], from: u64, ctx: WhatwgContext) -> Option<FoundEntity> {
+    let n: u64 = bs.len()
+    let p: u64 = from
+    while p < n {
+        p = simd_find1(bs, p, n, 0x26u8) // '&'
+        if p >= n || p + 1u64 >= n {
+            return .None
+        }
+        let next_b: u8 = bs[p + 1u64]
+        if next_b == 0x23u8 { // '#'
+            if try_parse_whatwg_numeric(bs, p) is .Some(ent) {
+                return .Some(ent)
+            }
+        } else if is_ascii_alnum(next_b) {
+            if try_parse_whatwg_named(bs, p, ctx) is .Some(ent) {
+                return .Some(ent)
+            }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn append_whatwg_from(bs: [u8], first: FoundEntity, ctx: WhatwgContext, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let ent: FoundEntity = first
+    loop {
+        if start < ent.start {
+            out.push_bytes(bs[start..ent.start])
+        }
+        write_decoded_val_into(ent.val, mut out)
+        start = ent.end
+        if start >= n {
+            break
+        }
+        let .Some(next) = find_whatwg_entity(bs, start, ctx) else {
+            out.push_bytes(bs[start..n])
+            break
+        }
+        ent = next
+    }
+}
+
+/// Decode HTML5 character references following WHATWG §13.2.5.72-§13.2.5.80 in `.Data`
+/// context (all 2,125 named entities, all 106 legacy semicolon-less entities, optional-`;`
+/// numeric entities, `U+FFFD` replacement, and exact Windows-1252 C1 replacements).
+@inline
+pub fn decode_html_entities_whatwg(text: str) -> EscapedView from { text } {
+    decode_html_entities_whatwg_in(text, .Data)
+}
+
+/// Decode HTML5 character references following WHATWG §13.2.5.72-§13.2.5.80 in the
+/// specified [[WhatwgContext]] (`.Data` or `.Attribute`).
+pub fn decode_html_entities_whatwg_in(text: str, ctx: WhatwgContext) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let .Some(first) = find_whatwg_entity(bs, 0u64, ctx) else {
+        return .Borrowed(text)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    append_whatwg_from(bs, first, ctx, mut out)
+    .Owned(out.into_str_lossy())
+}
+
+/// Append WHATWG HTML5 decoded text (`.Data` context) into `out` (0 heap allocations
+/// when `out` has sufficient spare capacity).
+@inline
+pub fn decode_html_entities_whatwg_into(text: str, mut out: std.bytes.Bytes) {
+    decode_html_entities_whatwg_bytes_into(text, .Data, mut out)
+}
+
+/// Append WHATWG HTML5 decoded bytes in `ctx` into `out`.
+pub fn decode_html_entities_whatwg_bytes_into(src: [u8], ctx: WhatwgContext, mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return
+    }
+    let .Some(first) = find_whatwg_entity(src, 0u64, ctx) else {
+        out.push_bytes(src)
+        return
+    }
+    append_whatwg_from(src, first, ctx, mut out)
+}

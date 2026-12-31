@@ -1,0 +1,386 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs and `std.Tape`
+/// property/fuzz tests for `html_escape`.
+namespace html_escape
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_borrowed_fast_paths() -> u64 {
+    let total: u64 = 0u64
+    // All inputs are > 23 bytes (past Blood inline `str` threshold) to prove
+    // zero heap allocations on unchanged `.Borrowed(view str)` fast paths!
+    let plain: str = "This is a realistic 84-byte plain ASCII paragraph with zero HTML special characters."
+    let euro_plain: str = "UTF-8 prose with € (0xE2 0x82 0xAC) and café — 60+ bytes with no escapes!"
+    let alnum_only: str = "AlphanumericToken0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+    let v0: EscapedView = encode_text_minimal(plain)
+    assert v0.is_borrowed()
+    total += v0.len()
+
+    let v1: EscapedView = encode_text(plain)
+    assert v1.is_borrowed()
+    total += v1.len()
+
+    let v2: EscapedView = encode_double_quoted_attribute(plain)
+    assert v2.is_borrowed()
+    total += v2.len()
+
+    let v3: EscapedView = encode_single_quoted_attribute(plain)
+    assert v3.is_borrowed()
+    total += v3.len()
+
+    let v4: EscapedView = encode_quoted_attribute(plain)
+    assert v4.is_borrowed()
+    total += v4.len()
+
+    let v5: EscapedView = encode_safe(plain)
+    assert v5.is_borrowed()
+    total += v5.len()
+
+    let v6: EscapedView = encode_unquoted_attribute(alnum_only)
+    assert v6.is_borrowed()
+    total += v6.len()
+
+    let v7: EscapedView = encode_script(plain)
+    assert v7.is_borrowed()
+    total += v7.len()
+
+    let v8: EscapedView = encode_style(plain)
+    assert v8.is_borrowed()
+    total += v8.len()
+
+    let v9: EscapedView = encode_script_quoted_text(euro_plain)
+    assert v9.is_borrowed()
+    total += v9.len()
+
+    let v10: EscapedView = encode_style_quoted_text(euro_plain)
+    assert v10.is_borrowed()
+    total += v10.len()
+
+    let v11: EscapedView = decode_html_entities(plain)
+    assert v11.is_borrowed()
+    total += v11.len()
+
+    let v12: EscapedView = decode_html_entities("Ampersands without valid entities: AT&T, &copy, &unknown;, &#0;, &#999999999;")
+    assert v12.is_borrowed()
+    total += v12.len()
+
+    let v13: EscapedView = decode_script(plain)
+    assert v13.is_borrowed()
+    total += v13.len()
+
+    let v14: EscapedView = decode_style(plain)
+    assert v14.is_borrowed()
+    total += v14.len()
+
+    let v15: EscapedView = decode_html_entities_whatwg(plain)
+    assert v15.is_borrowed()
+    total += v15.len()
+
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_into_buffers(mut out: std.bytes.Bytes) -> u64 {
+    let total: u64 = 0u64
+    let sample_xss: str = "<script>alert(\"XSS & 'quotes' / path\")</script><!-- comment -->"
+    let sample_ent: str = "5 &lt; 10 &amp; &quot;hi&quot; &nbsp; &mdash; &NotEqualTilde; &acE; &#x1F680; &#65; &unknown;"
+    let sample_whatwg: str = "Price: &#128;50 &mdash; &copy 2026 &reg &NotEqualTilde; &#x97; &#0;"
+    let sample_script_dec: str = "var s = '<\\/script><\\!-- \\x3C \\u2028 \\\\';"
+
+    out.clear()
+    encode_text_minimal_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_text_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_double_quoted_attribute_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_single_quoted_attribute_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_quoted_attribute_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_safe_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_unquoted_attribute_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_script_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_style_into("body { content: '</style><!--'; }", mut out)
+    total += out.len()
+
+    out.clear()
+    encode_script_quoted_text_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    encode_style_quoted_text_into(sample_xss, mut out)
+    total += out.len()
+
+    out.clear()
+    decode_html_entities_into(sample_ent, mut out)
+    total += out.len()
+
+    out.clear()
+    decode_html_entities_whatwg_into(sample_whatwg, mut out)
+    total += out.len()
+
+    out.clear()
+    decode_script_into(sample_script_dec, mut out)
+    total += out.len()
+
+    out.clear()
+    decode_script_quoted_text_into(sample_script_dec, mut out)
+    total += out.len()
+
+    out.clear()
+    decode_style_into("<\\/style><\\!--", mut out)
+    total += out.len()
+
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_slice_and_entity_lookup() -> u64 {
+    let total: u64 = 0u64
+    let dst: [u8; 256] = [0u8; 256]
+    let src: [u8] = b"<div class=\"a\" data-x='b/c'>&amp; &NotEqualTilde; &#x1F680;</div>"
+
+    total += encode_text_minimal_to_slice(src, mut dst) ?? 0u64
+    total += encode_text_to_slice(src, mut dst) ?? 0u64
+    total += encode_double_quoted_attribute_to_slice(src, mut dst) ?? 0u64
+    total += encode_single_quoted_attribute_to_slice(src, mut dst) ?? 0u64
+    total += encode_quoted_attribute_to_slice(src, mut dst) ?? 0u64
+    total += encode_safe_to_slice(src, mut dst) ?? 0u64
+    total += encode_unquoted_attribute_to_slice(b"Hello world & <ok>!", mut dst) ?? 0u64
+    total += decode_html_entities_to_slice(src, mut dst) ?? 0u64
+
+    // Direct O(1) static entity lookups must also perform 0 heap allocations
+    let names: [str; 8] = [
+        "amp",
+        "nbsp",
+        "mdash",
+        "euro",
+        "NotEqualTilde",
+        "acE",
+        "CounterClockwiseContourIntegral",
+        "definitely_unknown_entity_name_past_23",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if lookup_named_entity(names[i]) is .Some(v) {
+            total += v.len()
+        }
+        i += 1u64
+    }
+    total
+}
+
+test "budget_zero_alloc_borrowed_fast_paths" {
+    assert proof_zero_alloc_borrowed_fast_paths() > 0u64
+}
+
+test "budget_zero_alloc_into_buffers" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    assert proof_zero_alloc_into_buffers(mut out) > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_owned_view_accessors(ev: EscapedView) -> u64 {
+    assert ev.is_owned()
+    let s: view str = ev.as_str()
+    let b: [u8] = ev.as_bytes()
+    s.len() + b.len() + ev.len()
+}
+
+test "budget_zero_alloc_slice_and_entity_lookup" {
+    assert proof_zero_alloc_slice_and_entity_lookup() > 0u64
+    let owned: EscapedView = encode_safe("a long string > 23 bytes with <tags> & \"quotes\" / slashes")
+    assert proof_zero_alloc_owned_view_accessors(owned) > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Zero-Trap Fuzz Suites
+// ---------------------------------------------------------------------------
+
+test "property_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(96u64)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let alphabet: [u8; 20] = [
+        0x26u8, // '&'
+        0x3Cu8, // '<'
+        0x3Eu8, // '>'
+        0x22u8, // '"'
+        0x27u8, // '\''
+        0x2Fu8, // '/'
+        0x3Bu8, // ';'
+        0x23u8, // '#'
+        0x20u8, // ' '
+        0x09u8, // '\t'
+        0x0Au8, // '\n'
+        0x0Du8, // '\r'
+        0x5Cu8, // '\\'
+        0x21u8, // '!'
+        0x2Du8, // '-'
+        0x61u8, // 'a'
+        0x78u8, // 'x'
+        0x30u8, // '0'
+        0x39u8, // '9'
+        0x7Au8, // 'z'
+    ]
+    let i: u64 = 0u64
+    while i < n {
+        raw.push_byte(alphabet[t.pick(20u64)])
+        i += 1u64
+    }
+    let s: str = raw.into_str_lossy()
+
+    // Roundtrip: decode_html_entities(encode_*(s)) == s for all 6 named/fixed encoders + unquoted!
+    let e_min: str = encode_text_minimal(s).into_str()
+    assert decode_html_entities(e_min).as_str() == s
+
+    let e_txt: str = encode_text(s).into_str()
+    assert decode_html_entities(e_txt).as_str() == s
+
+    let e_dq: str = encode_double_quoted_attribute(s).into_str()
+    assert decode_html_entities(e_dq).as_str() == s
+
+    let e_sq: str = encode_single_quoted_attribute(s).into_str()
+    assert decode_html_entities(e_sq).as_str() == s
+
+    let e_q: str = encode_quoted_attribute(s).into_str()
+    assert decode_html_entities(e_q).as_str() == s
+
+    let e_safe: EscapedView = encode_safe(s)
+    let e_safe_str: str = e_safe.to_owned_str()
+    assert decode_html_entities(e_safe_str).as_str() == s
+
+    // All bytes in `alphabet` are printable ASCII or allowed C0 whitespace, so unquoted roundtrips too!
+    let e_unq: str = encode_unquoted_attribute(s).into_str()
+    assert decode_html_entities(e_unq).as_str() == s
+
+    // Verify `_into` and `_to_slice` agree bit-for-bit with `encode_safe`
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 6u64 + 16u64)
+    encode_safe_into(s, mut buf)
+    assert buf.view_of() == e_safe.as_bytes()
+
+    let dst: [u8; 600] = [0u8; 600]
+    let written: u64 = encode_safe_to_slice(s, mut dst) ?? 0u64
+    assert dst[0u64..written] == e_safe.as_bytes()
+
+    // Quoted JS & CSS roundtrip (no NUL in alphabet)
+    let js_q: str = encode_script_quoted_text(s).into_str()
+    assert decode_script_quoted_text(js_q).as_str() == s
+    let css_q: str = encode_style_quoted_text(s).into_str()
+    assert decode_style_quoted_text(css_q).as_str() == s
+}
+
+test "property_random_named_entity_lookup_and_decode" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let id: u64 = t.pick(NAMED_ENTITY_COUNT)
+    let .Some(name) = named_entity_name_at(id) else {
+        assert false
+        return
+    }
+    let .Some(val) = named_entity_value_at(id) else {
+        assert false
+        return
+    }
+    assert lookup_named_entity(name) == .Some(val.clone())
+    let wrapped: str = "before &$name; after"
+    let expected: str = "before $val after"
+    assert decode_html_entities(wrapped).as_str() == expected
+    assert decode_html_entities_whatwg(wrapped).as_str() == expected
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let specials: [u8; 16] = [
+        0x26u8, 0x23u8, 0x78u8, 0x58u8, 0x3Bu8, 0x3Cu8, 0x3Eu8, 0x2Fu8,
+        0x5Cu8, 0x21u8, 0x2Du8, 0x22u8, 0x27u8, 0xE2u8, 0x80u8, 0xA8u8,
+    ]
+    let i: u64 = 0u64
+    while i < n {
+        if t.pick(2u64) == 0u64 {
+            raw.push_byte(specials[t.pick(16u64)])
+        } else {
+            raw.push_byte(t.pick(256u64).to_u8())
+        }
+        i += 1u64
+    }
+    let bs: [u8] = raw.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2u64 + 16u64)
+
+    // Byte-slice APIs must never trap even on invalid UTF-8
+    encode_text_minimal_bytes_into(bs, mut out)
+    out.clear()
+    encode_text_bytes_into(bs, mut out)
+    out.clear()
+    encode_double_quoted_attribute_bytes_into(bs, mut out)
+    out.clear()
+    encode_single_quoted_attribute_bytes_into(bs, mut out)
+    out.clear()
+    encode_quoted_attribute_bytes_into(bs, mut out)
+    out.clear()
+    encode_safe_bytes_into(bs, mut out)
+    out.clear()
+    encode_unquoted_attribute_bytes_into(bs, mut out)
+    out.clear()
+    encode_script_bytes_into(bs, mut out)
+    out.clear()
+    encode_style_bytes_into(bs, mut out)
+    out.clear()
+    decode_html_entities_bytes_into(bs, mut out)
+    out.clear()
+    decode_html_entities_whatwg_bytes_into(bs, .Data, mut out)
+    out.clear()
+    decode_html_entities_whatwg_bytes_into(bs, .Attribute, mut out)
+    out.clear()
+    decode_script_bytes_into(bs, mut out)
+    out.clear()
+    decode_style_bytes_into(bs, mut out)
+    let _ = lookup_named_entity_bytes(bs)
+
+    // String APIs on lossy UTF-8 must also never trap and preserve length invariants
+    let s: str = raw.into_str_lossy()
+    let e_txt: EscapedView = encode_text(s)
+    let e_safe: EscapedView = encode_safe(s)
+    let e_unq: EscapedView = encode_unquoted_attribute(s)
+    let e_scr: EscapedView = encode_script(s)
+    let e_sty: EscapedView = encode_style(s)
+    let d_scr: EscapedView = decode_script(s)
+    let d_sty: EscapedView = decode_style(s)
+    assert e_txt.len() >= s.len()
+    assert e_safe.len() >= e_txt.len()
+    assert e_unq.len() >= s.len()
+    assert e_scr.len() >= s.len()
+    assert e_sty.len() >= s.len()
+    assert d_scr.len() <= s.len()
+    assert d_sty.len() <= s.len()
+    let _ = encode_script_quoted_text(s)
+    let _ = encode_style_quoted_text(s)
+    let _ = decode_html_entities(s)
+    let _ = decode_html_entities_whatwg(s)
+    let _ = decode_script_quoted_text(s)
+    let _ = decode_style_quoted_text(s)
+}

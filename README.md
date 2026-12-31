@@ -1,0 +1,163 @@
+# `html_escape` — Pure Blood SIMD HTML Escaper & Complete WHATWG HTML5 Entity Decoder
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/html-escape@v0.1.0 --name html_escape` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure **Blood `v0.0.26`** context-aware HTML, `<script>`, and `<style>` escaper and complete
+WHATWG HTML5 character reference decoder with 100% semantic parity against
+[`magiclen/html-escape`](https://github.com/magiclen/html-escape) (`html-escape 0.3.1`, MIT),
+plus an optional WHATWG HTML5 browser-tokenizer decoder with all 106 legacy semicolon-less
+entities and the exact Windows-1252 C1 replacement table.
+
+## Capabilities & Scope
+
+- **Context-Aware HTML Entity Encoders (`encode.blood`):**
+  - `encode_text_minimal` (`&`, `<`), `encode_text` (`&`, `<`, `>`),
+    `encode_double_quoted_attribute` (`&`, `<`, `>`, `"`),
+    `encode_single_quoted_attribute` (`&`, `<`, `>`, `'`),
+    `encode_quoted_attribute` (`&`, `<`, `>`, `"`, `'`),
+    `encode_safe` (`&`, `<`, `>`, `"`, `'`, `/`), and
+    `encode_unquoted_attribute` (all non-alphanumeric ASCII bytes `< 128` via named entities +
+    uppercase `&#xHH;`).
+  - Zero-allocation `.Borrowed(view str)` fast path via `EscapedView` when no byte needs
+    escaping, plus `*_into` (`std.bytes.Bytes`), `*_bytes_into` (`[u8]`), and fixed-buffer
+    `*_to_slice` (`fails { WriteError }`) writers.
+- **Complete WHATWG HTML5 Entity Decoder (`decode.blood`, `tables.blood`):**
+  - All **2,125** official WHATWG HTML5 named entities (including all **93** dual-code-point
+    entities like `&NotEqualTilde;` and `&acE;`, and 31-byte names like
+    `&CounterClockwiseContourIntegral;`) in **O(1)** via a compact ~45.4 KiB static
+    open-addressing hash table (`8,192` slots, average `1.138` probes, max `4` probes) with
+    a 6-entry inline fast path (`amp`, `lt`, `gt`, `quot`, `apos`, `nbsp`) and **zero runtime
+    initialization**.
+  - Exact `html-escape 0.3.1` decimal (`&#123;`) and hexadecimal (`&#x1F600;` / `&#X1f680;`)
+    numeric entity decoding (arbitrary leading zeros, rejects NUL/non-whitespace C0 controls,
+    surrogates, and `> 0x10FFFF` leaving them unchanged, passes `0x80..=0x9F` directly).
+  - Direct O(1) table helpers: `lookup_named_entity`, `lookup_named_entity_bytes`,
+    `named_entity_name_at`, `named_entity_value_at`.
+- **Optional WHATWG Browser-Spec Decoder (`whatwg.blood`):**
+  - `decode_html_entities_whatwg`, `decode_html_entities_whatwg_in` (`.Data` / `.Attribute`
+    context protection per WHATWG §13.2.5.73), `decode_html_entities_whatwg_into`,
+    `decode_html_entities_whatwg_bytes_into`, and `whatwg_numeric_replacement`.
+  - Resolves all **106** legacy semicolon-less named entities (`&amp`, `&copy`, `&reg`, `&lt`,
+    `&gt`, `&quot`, ..., `&yuml`), optional-`;` numeric references, `U+FFFD` replacement for
+    NUL/surrogates/out-of-range values, and the exact 32-entry Windows-1252 C1 replacement
+    table (`0x80..=0x9F`).
+- **`<script>` and `<style>` Element Encoders & Decoders (`element.blood`):**
+  - `encode_script`, `decode_script`, `encode_style`, `decode_style` (`</script>` ↔ `<\/script>`,
+    `</style>` ↔ `<\/style>`, `<!--` ↔ `<\!--`, including case-insensitive tag names, all HTML5
+    tag delimiters, and unfinished end tags at EOF).
+  - All 6 quoted-string raw-text encoders and decoders (`*_single_quoted_text`,
+    `*_double_quoted_text`, `*_quoted_text` for both `<script>` and `<style>`), including
+    backslash escaping, C0 controls & `<` (`\xHH` in JS, `\HH ` in CSS, NUL → `U+FFFD` in CSS),
+    JS `\u2028`/`\u2029`, and legacy tag/comment unescaping.
+
+## Design Highlights
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, **0 external
+  dependencies** (`std` only) — compiles natively and to freestanding
+  `wasm32-unknown-unknown` with **0 host imports**.
+- **SIMD-accelerated scanning (`simd.blood`):** `u8x32` / `u8x16` vectorized scanning across
+  all encoders and decoders, using exact zero-false-positive nibble tables for attribute/safe
+  escapers and vectorized ASCII range predicates for unquoted attributes and quoted element text.
+- **Proven zero-allocation hot paths:** 3 `@budget(max_heap_allocs: 0)` proofs verify that
+  unchanged `.Borrowed` fast paths (on `>23`-byte strings), all `*_into` / `*_bytes_into`
+  reusable buffer writers, all `*_to_slice` stack writers, `EscapedView` accessors, and O(1)
+  `lookup_named_entity` perform **0 heap allocations**.
+- **Exhaustively verified:** 17 VM tests across `html_escape_tests.blood` (exhaustive
+  verification and golden FNV-1a digest over all 2,125 named entities and all 106 legacy
+  entities, strict numeric & C0/C1/surrogate rules, all `<script>`/`<style>` variants, and a
+  `0..=130` SIMD boundary offset sweep) and `budget_property_tests.blood` (3
+  `@budget(max_heap_allocs: 0)` proofs and 3 `std.Tape` round-trip & zero-trap fuzz suites).
+
+## Installation
+
+Add `html_escape` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    src: "."
+    deps: [
+        Dep { name: "html_escape", git: "https://github.com/Blood-Libs/html-escape", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Encoding HTML Text, Attributes, and Elements
+
+```blood
+// Unchanged strings borrow directly with zero heap allocations
+let clean: html_escape.EscapedView = html_escape.encode_text("hello world")
+assert clean.is_borrowed()
+assert clean.as_str() == "hello world"
+
+// Context-specific HTML escaping
+assert html_escape.encode_text("a > b && a < c").as_str() == "a &gt; b &amp;&amp; a &lt; c"
+assert html_escape.encode_double_quoted_attribute("\"quoted\" & <tag>").as_str()
+    == "&quot;quoted&quot; &amp; &lt;tag&gt;"
+assert html_escape.encode_safe("<a href=\"/x\">'hi'</a>").as_str()
+    == "&lt;a href=&quot;&#x2F;x&quot;&gt;&#x27;hi&#x27;&lt;&#x2F;a&gt;"
+assert html_escape.encode_unquoted_attribute("Hello world!").as_str() == "Hello&#x20;world&#x21;"
+
+// Reusable zero-allocation buffer writers (`*_into`)
+let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+out.push_str("<p title=\"")
+html_escape.encode_double_quoted_attribute_into("5 < 10 & \"ok\"", mut out)
+out.push_str("\">")
+html_escape.encode_text_into("A & B", mut out)
+out.push_str("</p>")
+```
+
+### Decoding HTML5 Entities
+
+```blood
+// Exact html-escape 0.3.1 decoding (all 2,125 WHATWG named entities + decimal/hex)
+assert html_escape.decode_html_entities("Hello&#x20;world&#x21;").as_str() == "Hello world!"
+assert html_escape.decode_html_entities("&NotEqualTilde; &mdash; &#x1F680;").as_str()
+    == "\u{2242}\u{0338} \u{2014} \u{1F680}"
+
+// Optional WHATWG browser-spec decoding (legacy semicolon-less + Windows-1252 C1 table)
+assert html_escape.decode_html_entities_whatwg("&#128;50 &copy 2026 &amp &reg").as_str()
+    == "\u{20AC}50 \u{00A9} 2026 & \u{00AE}"
+assert html_escape.decode_html_entities_whatwg_in("?a=1&copy=2&copy;", .Attribute).as_str()
+    == "?a=1&copy=2\u{00A9}"
+
+// <script> and <style> element & quoted-string helpers
+assert html_escape.encode_script("alert('</script>');").as_str() == "alert('<\\/script>');"
+assert html_escape.decode_script("alert('<\\/script>');").as_str() == "alert('</script>');"
+assert html_escape.encode_script_single_quoted_text("C:\\temp\\file").as_str()
+    == "C:\\\\temp\\\\file"
+```
+
+## Parity Matrix vs `html-escape 0.3.1`
+
+| Feature / API | `html-escape 0.3.1` (Rust) | `html_escape 0.1.0` (Blood) | Notes |
+|---|---|---|---|
+| `encode_text_minimal`, `encode_text` | `Cow<'_, str>` + `*_to_string`/`vec`/`writer` | **100% parity** (`EscapedView` + `*_into`/`bytes_into`/`to_slice`) | SIMD `u8x32`/`u8x16` scan |
+| `encode_{double,single,}_quoted_attribute`, `encode_safe` | `Cow<'_, str>` | **100% parity** | Zero-false-positive SIMD nibble LUT |
+| `encode_unquoted_attribute` | ASCII non-alnum → named / `&#xHH;` | **100% parity** | Vectorized `u8x32` range check |
+| `encode_script`, `encode_style`, `decode_script`, `decode_style` | Tag + `<!--` + EOF state machine | **100% parity** | SIMD `<` skip + exact state machine |
+| `encode_*_quoted_text`, `decode_*_quoted_text` (JS & CSS) | 6 encoders + 6 decoders | **100% parity** | Exact `\xHH`, `\HH `, `\u2028`/`\u2029`, CSS NUL→`U+FFFD`, legacy tags |
+| `decode_html_entities` | 2,125 named (binary search) + strict numeric | **100% parity** (O(1) static hash, 1.138 avg probes) | Exact `decode_character` C0/surrogate/C1 behavior |
+| WHATWG legacy semicolon-less & Windows-1252 C1 | Not in `0.3.1` | **Bonus `decode_html_entities_whatwg*`** | All 106 legacy entities + 32-entry C1 table + `.Data`/`.Attribute` |
+| `std::io::Write` `*_to_writer` | Feature-gated `std` | Replaced by pure `*_into` (`Bytes`) & `*_to_slice` (`[u8]`) | Keeps `caps: []` and 0-import freestanding WASM |
+
+## Limitations
+
+- Streaming OS I/O writers (`*_to_writer`) are intentionally omitted so the package stays
+  `caps: []` and freestanding `wasm32-unknown-unknown` compatible; callers stream into
+  reusable `std.bytes.Bytes` buffers (`*_into`) or fixed `[u8]` slices (`*_to_slice`).
+- As with upstream `html-escape 0.3.1`, `encode_script` and `encode_style` scan raw element
+  text without parsing full JavaScript/CSS grammars, and `encode_safe` is not a
+  context-independent HTML sanitizer.
+
+## License & Credits
+
+Licensed under the [MIT License](LICENSE). Semantics and entity dataset derived from
+[`magiclen/html-escape`](https://github.com/magiclen/html-escape) (`v0.3.1`, Copyright © 2020
+magiclen.org / Ron Li) and the WHATWG HTML Living Standard (`entities.json`). See
+[NOTICE.md](NOTICE.md) for full attribution details.

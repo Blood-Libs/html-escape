@@ -1,0 +1,12 @@
+/// Pure Blood WHATWG HTML5 entity decoder (all 2,125 named entities, decimal & hex
+/// numeric references, plus optional WHATWG legacy/Windows-1252 C1 mode) and SIMD
+/// context-aware HTML/script/style escaper with 100% semantic parity against
+/// `html-escape 0.3.1`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "html_escape"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

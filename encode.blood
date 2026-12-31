@@ -1,0 +1,469 @@
+/// SIMD-accelerated HTML entity encoders with 100% semantic parity against
+/// `html-escape 0.3.1` (`src/encode/html_entity/`).
+///
+/// Every `encode_*` function returns `EscapedView.Borrowed(text)` with zero heap
+/// allocations when no byte requires escaping. Every `encode_*_into`, `encode_*_bytes_into`,
+/// and `encode_*_to_slice` writer operates with zero heap allocations when output capacity
+/// suffices.
+namespace html_escape
+
+priv const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
+
+@derive(Copy, Eq)
+priv enum EscapeMode {
+    TextMinimal,
+    Text,
+    DoubleQuote,
+    SingleQuote,
+    Quoted,
+    Safe,
+}
+
+@inline(always)
+priv fn simd_find_mode(bs: [u8], from: u64, to: u64, mode: EscapeMode) -> u64 {
+    match mode {
+        .TextMinimal => simd_find2(bs, from, to, 0x26u8, 0x3Cu8),
+        .Text => simd_find3(bs, from, to, 0x26u8, 0x3Cu8, 0x3Eu8),
+        .DoubleQuote => simd_find_double_quote(bs, from, to),
+        .SingleQuote => simd_find_single_quote(bs, from, to),
+        .Quoted => simd_find_quote(bs, from, to),
+        .Safe => simd_find_safe(bs, from, to),
+    }
+}
+
+@inline(always)
+priv fn entity_replacement(b: u8) -> view str {
+    match b {
+        0x26u8 => "&amp;",  // '&'
+        0x3Cu8 => "&lt;",   // '<'
+        0x3Eu8 => "&gt;",   // '>'
+        0x22u8 => "&quot;", // '"'
+        0x27u8 => "&#x27;", // '\''
+        0x2Fu8 => "&#x2F;", // '/'
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic SIMD Core for Named/Fixed-Entity Escapers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn push_entity_mode(b: u8, mut out: std.bytes.Bytes) {
+    match b {
+        0x26u8 => out.push_str("&amp;"),
+        0x3Cu8 => out.push_str("&lt;"),
+        0x3Eu8 => out.push_str("&gt;"),
+        0x22u8 => out.push_str("&quot;"),
+        0x27u8 => out.push_str("&#x27;"),
+        0x2Fu8 => out.push_str("&#x2F;"),
+        _ => out.push_byte(b),
+    }
+}
+
+@inline
+priv fn encode_mode_from_hit(bs: [u8], first: u64, mode: EscapeMode, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if start < hit {
+            out.push_bytes(bs[start..hit])
+        }
+        push_entity_mode(bs[hit], mut out)
+        start = hit + 1u64
+        if start >= n {
+            break
+        }
+        hit = simd_find_mode(bs, start, n, mode)
+        if hit == n {
+            out.push_bytes(bs[start..n])
+            break
+        }
+    }
+}
+
+@inline
+priv fn encode_mode_view(text: str, mode: EscapeMode) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let first: u64 = simd_find_mode(bs, 0u64, n, mode)
+    if first == n {
+        return .Borrowed(text)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    encode_mode_from_hit(bs, first, mode, mut out)
+    .Owned(out.into_str_lossy())
+}
+
+@inline
+priv fn encode_mode_bytes_into(bs: [u8], mode: EscapeMode, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return
+    }
+    out.reserve(n)
+    let first: u64 = simd_find_mode(bs, 0u64, n, mode)
+    if first == n {
+        out.push_bytes(bs)
+        return
+    }
+    encode_mode_from_hit(bs, first, mode, mut out)
+}
+
+@inline(always)
+priv fn copy_slice_checked(mut dst: [u8], at: u64, src: [u8]) -> u64 fails { WriteError } {
+    let slen: u64 = src.len()
+    if slen > dst.len() - at {
+        fail .BufferTooSmall { needed: at + slen, available: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < slen {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+    at + slen
+}
+
+@inline
+priv fn encode_mode_to_slice(src: [u8], mode: EscapeMode, mut dst: [u8]) -> u64 fails { WriteError } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let first: u64 = simd_find_mode(src, 0u64, n, mode)
+    if first == n {
+        return copy_slice_checked(mut dst, 0u64, src)?
+    }
+    let w: u64 = 0u64
+    let start: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if start < hit {
+            w = copy_slice_checked(mut dst, w, src[start..hit])?
+        }
+        let rep: [u8] = entity_replacement(src[hit])
+        w = copy_slice_checked(mut dst, w, rep)?
+        start = hit + 1u64
+        if start >= n {
+            break
+        }
+        hit = simd_find_mode(src, start, n, mode)
+        if hit == n {
+            w = copy_slice_checked(mut dst, w, src[start..n])?
+            break
+        }
+    }
+    w
+}
+
+// ---------------------------------------------------------------------------
+// 1. `encode_text_minimal` (`&` -> `&amp;`, `<` -> `&lt;`)
+// ---------------------------------------------------------------------------
+
+/// Encode text used as regular HTML text (minimal: `&` and `<`).
+@inline
+pub fn encode_text_minimal(text: str) -> EscapedView from { text } {
+    encode_mode_view(text, .TextMinimal)
+}
+
+/// Append minimal HTML-escaped text (`&`, `<`) into `out`.
+@inline
+pub fn encode_text_minimal_into(text: str, mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(text, .TextMinimal, mut out)
+}
+
+/// Append minimal HTML-escaped bytes (`&`, `<`) into `out`.
+@inline
+pub fn encode_text_minimal_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(src, .TextMinimal, mut out)
+}
+
+/// Write minimal HTML-escaped bytes (`&`, `<`) into `dst`, returning bytes written.
+@inline
+pub fn encode_text_minimal_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    encode_mode_to_slice(src, .TextMinimal, mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. `encode_text` (`&` -> `&amp;`, `<` -> `&lt;`, `>` -> `&gt;`)
+// ---------------------------------------------------------------------------
+
+/// Encode text used as regular HTML text (`&`, `<`, `>`).
+@inline
+pub fn encode_text(text: str) -> EscapedView from { text } {
+    encode_mode_view(text, .Text)
+}
+
+/// Append HTML-escaped text (`&`, `<`, `>`) into `out`.
+@inline
+pub fn encode_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(text, .Text, mut out)
+}
+
+/// Append HTML-escaped bytes (`&`, `<`, `>`) into `out`.
+@inline
+pub fn encode_text_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(src, .Text, mut out)
+}
+
+/// Write HTML-escaped bytes (`&`, `<`, `>`) into `dst`, returning bytes written.
+@inline
+pub fn encode_text_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    encode_mode_to_slice(src, .Text, mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. `encode_double_quoted_attribute` (`&`, `<`, `>`, `"`)
+// ---------------------------------------------------------------------------
+
+/// Encode text used in a double-quoted HTML attribute (`&`, `<`, `>`, `"`).
+@inline
+pub fn encode_double_quoted_attribute(text: str) -> EscapedView from { text } {
+    encode_mode_view(text, .DoubleQuote)
+}
+
+/// Append double-quoted attribute-escaped text into `out`.
+@inline
+pub fn encode_double_quoted_attribute_into(text: str, mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(text, .DoubleQuote, mut out)
+}
+
+/// Append double-quoted attribute-escaped bytes into `out`.
+@inline
+pub fn encode_double_quoted_attribute_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(src, .DoubleQuote, mut out)
+}
+
+/// Write double-quoted attribute-escaped bytes into `dst`, returning bytes written.
+@inline
+pub fn encode_double_quoted_attribute_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    encode_mode_to_slice(src, .DoubleQuote, mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 4. `encode_single_quoted_attribute` (`&`, `<`, `>`, `'`)
+// ---------------------------------------------------------------------------
+
+/// Encode text used in a single-quoted HTML attribute (`&`, `<`, `>`, `'`).
+@inline
+pub fn encode_single_quoted_attribute(text: str) -> EscapedView from { text } {
+    encode_mode_view(text, .SingleQuote)
+}
+
+/// Append single-quoted attribute-escaped text into `out`.
+@inline
+pub fn encode_single_quoted_attribute_into(text: str, mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(text, .SingleQuote, mut out)
+}
+
+/// Append single-quoted attribute-escaped bytes into `out`.
+@inline
+pub fn encode_single_quoted_attribute_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(src, .SingleQuote, mut out)
+}
+
+/// Write single-quoted attribute-escaped bytes into `dst`, returning bytes written.
+@inline
+pub fn encode_single_quoted_attribute_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    encode_mode_to_slice(src, .SingleQuote, mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 5. `encode_quoted_attribute` (`&`, `<`, `>`, `"`, `'`)
+// ---------------------------------------------------------------------------
+
+/// Encode text used in a single- or double-quoted HTML attribute (`&`, `<`, `>`, `"`, `'`).
+@inline
+pub fn encode_quoted_attribute(text: str) -> EscapedView from { text } {
+    encode_mode_view(text, .Quoted)
+}
+
+/// Append quoted attribute-escaped text into `out`.
+@inline
+pub fn encode_quoted_attribute_into(text: str, mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(text, .Quoted, mut out)
+}
+
+/// Append quoted attribute-escaped bytes into `out`.
+@inline
+pub fn encode_quoted_attribute_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(src, .Quoted, mut out)
+}
+
+/// Write quoted attribute-escaped bytes into `dst`, returning bytes written.
+@inline
+pub fn encode_quoted_attribute_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    encode_mode_to_slice(src, .Quoted, mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 6. `encode_safe` (`&`, `<`, `>`, `"`, `'`, `/`)
+// ---------------------------------------------------------------------------
+
+/// Encode `&`, `<`, `>`, `"`, `'`, and `/` as HTML entities (`&#x27;`, `&#x2F;`).
+@inline
+pub fn encode_safe(text: str) -> EscapedView from { text } {
+    encode_mode_view(text, .Safe)
+}
+
+/// Append safe HTML-escaped text (`&`, `<`, `>`, `"`, `'`, `/`) into `out`.
+@inline
+pub fn encode_safe_into(text: str, mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(text, .Safe, mut out)
+}
+
+/// Append safe HTML-escaped bytes (`&`, `<`, `>`, `"`, `'`, `/`) into `out`.
+@inline
+pub fn encode_safe_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_mode_bytes_into(src, .Safe, mut out)
+}
+
+/// Write safe HTML-escaped bytes (`&`, `<`, `>`, `"`, `'`, `/`) into `dst`.
+@inline
+pub fn encode_safe_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    encode_mode_to_slice(src, .Safe, mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 7. `encode_unquoted_attribute` (all ASCII non-alphanumeric bytes)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn push_unquoted_entity(b: u8, mut out: std.bytes.Bytes) {
+    match b {
+        0x26u8 => out.push_str("&amp;"),
+        0x3Cu8 => out.push_str("&lt;"),
+        0x3Eu8 => out.push_str("&gt;"),
+        0x22u8 => out.push_str("&quot;"),
+        _ => {
+            let ent: [u8; 6] = [
+                0x26u8, // '&'
+                0x23u8, // '#'
+                0x78u8, // 'x'
+                HEX_UPPER[(b >> 4u8).to_u64()],
+                HEX_UPPER[(b & 0x0Fu8).to_u64()],
+                0x3Bu8, // ';'
+            ]
+            out.push_bytes(ent)
+        },
+    }
+}
+
+@inline
+priv fn encode_unquoted_from_hit(bs: [u8], first: u64, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if start < hit {
+            out.push_bytes(bs[start..hit])
+        }
+        push_unquoted_entity(bs[hit], mut out)
+        start = hit + 1u64
+        if start >= n {
+            break
+        }
+        hit = simd_find_unquoted_escape(bs, start, n)
+        if hit == n {
+            out.push_bytes(bs[start..n])
+            break
+        }
+    }
+}
+
+/// Encode text used in an unquoted HTML attribute.
+///
+/// Escapes every ASCII non-alphanumeric byte (`b < 128 && !alnum(b)`):
+/// `&`, `<`, `>`, `"` use named entities; all other non-alphanumeric ASCII bytes
+/// use uppercase `&#xHH;`. Non-ASCII UTF-8 bytes are left unchanged.
+@inline
+pub fn encode_unquoted_attribute(text: str) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let first: u64 = simd_find_unquoted_escape(bs, 0u64, n)
+    if first == n {
+        return .Borrowed(text)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    encode_unquoted_from_hit(bs, first, mut out)
+    .Owned(out.into_str_lossy())
+}
+
+/// Append unquoted HTML attribute-escaped text into `out`.
+@inline
+pub fn encode_unquoted_attribute_into(text: str, mut out: std.bytes.Bytes) {
+    encode_unquoted_attribute_bytes_into(text, mut out)
+}
+
+/// Append unquoted HTML attribute-escaped bytes into `out`.
+@inline
+pub fn encode_unquoted_attribute_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return
+    }
+    out.reserve(n)
+    let first: u64 = simd_find_unquoted_escape(src, 0u64, n)
+    if first == n {
+        out.push_bytes(src)
+        return
+    }
+    encode_unquoted_from_hit(src, first, mut out)
+}
+
+/// Write unquoted HTML attribute-escaped bytes into `dst`, returning bytes written.
+pub fn encode_unquoted_attribute_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let first: u64 = simd_find_unquoted_escape(src, 0u64, n)
+    if first == n {
+        return copy_slice_checked(mut dst, 0u64, src)?
+    }
+    let w: u64 = 0u64
+    let start: u64 = 0u64
+    let hit: u64 = first
+    loop {
+        if start < hit {
+            w = copy_slice_checked(mut dst, w, src[start..hit])?
+        }
+        let b: u8 = src[hit]
+        if b == 0x26u8 {
+            w = copy_slice_checked(mut dst, w, "&amp;")?
+        } else if b == 0x3Cu8 {
+            w = copy_slice_checked(mut dst, w, "&lt;")?
+        } else if b == 0x3Eu8 {
+            w = copy_slice_checked(mut dst, w, "&gt;")?
+        } else if b == 0x22u8 {
+            w = copy_slice_checked(mut dst, w, "&quot;")?
+        } else {
+            let ent: [u8; 6] = [
+                0x26u8,
+                0x23u8,
+                0x78u8,
+                HEX_UPPER[(b >> 4u8).to_u64()],
+                HEX_UPPER[(b & 0x0Fu8).to_u64()],
+                0x3Bu8,
+            ]
+            w = copy_slice_checked(mut dst, w, ent)?
+        }
+        start = hit + 1u64
+        if start >= n {
+            break
+        }
+        hit = simd_find_unquoted_escape(src, start, n)
+        if hit == n {
+            w = copy_slice_checked(mut dst, w, src[start..n])?
+            break
+        }
+    }
+    w
+}

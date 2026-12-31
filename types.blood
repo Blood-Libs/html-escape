@@ -1,0 +1,118 @@
+/// Core types (`EscapedView`, `WriteError`, `WhatwgContext`) for `html_escape`.
+namespace html_escape
+
+/// Copy-on-write string result returned by `encode_*` and `decode_*` functions.
+///
+/// When the input needs no escaping or decoding, `.Borrowed(text)` is returned
+/// directly with zero heap allocations.
+pub enum EscapedView {
+    /// Input was unchanged; borrows directly from the caller's string (0 heap allocations).
+    Borrowed(view str),
+    /// Input required escaping or decoding; owns the transformed UTF-8 string.
+    Owned(str),
+}
+
+/// Borrow the underlying string content without allocating or cloning.
+@inline(always)
+pub fn EscapedView.as_str(v: EscapedView) -> view str from { v } {
+    match v {
+        .Borrowed(s) => s,
+        .Owned(s) => s,
+    }
+}
+
+/// Borrow the underlying UTF-8 bytes without allocating or cloning.
+@inline(always)
+pub fn EscapedView.as_bytes(v: EscapedView) -> [u8] from { v } {
+    match v {
+        .Borrowed(s) => s,
+        .Owned(s) => s,
+    }
+}
+
+/// Consume `v` into an owned `str`, cloning only if `.Borrowed`.
+@inline(always)
+pub fn EscapedView.into_str(move v: EscapedView) -> str {
+    match move v {
+        .Borrowed(s) => s.to_owned(),
+        .Owned(s) => s,
+    }
+}
+
+/// Copy `v` into a fresh owned `str`.
+@inline(always)
+pub fn EscapedView.to_owned_str(v: EscapedView) -> str {
+    match v {
+        .Borrowed(s) => s.to_owned(),
+        .Owned(s) => s.clone(),
+    }
+}
+
+/// Return `true` if `v` borrowed the original input unchanged (zero-allocation fast path).
+@inline(always)
+pub fn EscapedView.is_borrowed(v: EscapedView) -> bool {
+    v is .Borrowed(_)
+}
+
+/// Return `true` if `v` allocated an owned transformed string.
+@inline(always)
+pub fn EscapedView.is_owned(v: EscapedView) -> bool {
+    v is .Owned(_)
+}
+
+/// Byte length of the underlying UTF-8 string.
+@inline(always)
+pub fn EscapedView.len(v: EscapedView) -> u64 {
+    match v {
+        .Borrowed(s) => s.len(),
+        .Owned(s) => s.len(),
+    }
+}
+
+/// Return `true` if the underlying string is empty.
+@inline(always)
+pub fn EscapedView.is_empty(v: EscapedView) -> bool {
+    v.len() == 0u64
+}
+
+impl std.Eq for EscapedView {
+    fn eq(a: EscapedView, b: EscapedView) -> bool {
+        a.as_str() == b.as_str()
+    }
+}
+
+impl std.Show for EscapedView {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+/// Error returned when writing escaped or decoded output into a caller-supplied
+/// fixed `[u8]` slice exceeds its capacity.
+@derive(Copy, Eq, Hash, Show)
+pub enum WriteError {
+    /// Output slice was too small to fit the transformed bytes.
+    BufferTooSmall { needed: u64, available: u64 },
+}
+
+/// Human-readable description of [[WriteError]].
+pub fn WriteError.message(err: WriteError) -> str {
+    match err {
+        .BufferTooSmall { needed, available } =>
+            "output buffer too small: needed $needed, available $available",
+    }
+}
+
+/// HTML tokenization context for optional WHATWG browser-spec decoding
+/// (`decode_html_entities_whatwg_in`).
+///
+/// Per WHATWG HTML §13.2.5.73, in `.Attribute` context a legacy semicolon-less
+/// named character reference immediately followed by `=` or an ASCII alphanumeric
+/// character is left unexpanded.
+@derive(Copy, Eq, Hash, Show)
+pub enum WhatwgContext {
+    /// Normal HTML text / RCDATA content.
+    Data,
+    /// HTML attribute value content.
+    Attribute,
+}

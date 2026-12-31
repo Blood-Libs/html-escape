@@ -1,0 +1,1006 @@
+/// Raw-text `<script>` and `<style>` element encoders and decoders (including
+/// single-quoted, double-quoted, and combined quoted-string variants) with 100%
+/// semantic parity against `html-escape 0.3.1` (`src/encode/element/` & `src/decode/element/`).
+namespace html_escape
+
+// ---------------------------------------------------------------------------
+// Tag / Comment End-Delimiter Check
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_raw_tag_term(b: u8) -> bool {
+    b == 0x2Fu8 // '/'
+        || b == 0x3Eu8 // '>'
+        || (b >= 9u8 && b <= 13u8)
+        || (b >= 28u8 && b <= 32u8)
+}
+
+@inline(always)
+priv fn eq_ascii_case(b: u8, lower: u8) -> bool {
+    (b | 32u8) == lower
+}
+
+// ---------------------------------------------------------------------------
+// 1. `<script>` and `<style>` Whole-Element Encoders
+//    (`</script>` -> `<\/script>`, `</style>` -> `<\/style>`, `<!--` -> `<\!--`)
+// ---------------------------------------------------------------------------
+
+/// Advance the `encode_script` / `encode_style` state machine by one byte `b`.
+/// Returns:
+/// - `0`: no escape inserted (`step` updated)
+/// - `1`: insert `\` at `p - tag_len` (`</script>` or `</style>`)
+/// - `2`: insert `\` at `p - 2` (`<!--`)
+@inline(always)
+priv fn step_encode_elem(b: u8, is_style: bool, mut step: u8) -> u8 {
+    let s: u8 = step
+    if s == 0u8 {
+        if b == 0x3Cu8 { step = 1u8 }
+        return 0u8
+    }
+    if s == 1u8 {
+        if b == 0x2Fu8 { step = 2u8 }
+        else if b == 0x21u8 { step = 10u8 }
+        else if b == 0x3Cu8 { step = 1u8 }
+        else { step = 0u8 }
+        return 0u8
+    }
+    if s == 10u8 {
+        if b == 0x2Du8 { step = 11u8 }
+        else if b == 0x3Cu8 { step = 1u8 }
+        else { step = 0u8 }
+        return 0u8
+    }
+    if s == 11u8 {
+        if b == 0x2Du8 {
+            step = 0u8
+            return 2u8
+        }
+        step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+        return 0u8
+    }
+    if !is_style {
+        // </script> states 2..=8
+        if s == 8u8 {
+            if is_raw_tag_term(b) {
+                step = 0u8
+                return 1u8
+            }
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+            return 0u8
+        }
+        let want: u8 = match s {
+            2u8 => 0x73u8, // 's'
+            3u8 => 0x63u8, // 'c'
+            4u8 => 0x72u8, // 'r'
+            5u8 => 0x69u8, // 'i'
+            6u8 => 0x70u8, // 'p'
+            _ => 0x74u8,   // 't' (s == 7)
+        }
+        if eq_ascii_case(b, want) {
+            step = s + 1u8
+        } else {
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+        }
+        0u8
+    } else {
+        // </style> states 2..=7
+        if s == 7u8 {
+            if is_raw_tag_term(b) {
+                step = 0u8
+                return 1u8
+            }
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+            return 0u8
+        }
+        let want: u8 = match s {
+            2u8 => 0x73u8, // 's'
+            3u8 => 0x74u8, // 't'
+            4u8 => 0x79u8, // 'y'
+            5u8 => 0x6Cu8, // 'l'
+            _ => 0x65u8,   // 'e' (s == 6)
+        }
+        if eq_ascii_case(b, want) {
+            step = s + 1u8
+        } else {
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+        }
+        0u8
+    }
+}
+
+priv fn encode_raw_elem_bytes_into(bs: [u8], is_style: bool, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return
+    }
+    let tag_back: u64 = if is_style { 6u64 } else { 7u64 }
+    let eof_step: u8 = if is_style { 7u8 } else { 8u8 }
+    out.reserve(n)
+
+    let start: u64 = 0u64
+    let p: u64 = 0u64
+    let step: u8 = 0u8
+
+    loop {
+        p = simd_find1(bs, p, n, 0x3Cu8) // '<'
+        if p >= n {
+            break
+        }
+        while p < n {
+            let hit: u8 = step_encode_elem(bs[p], is_style, mut step)
+            if hit == 1u8 {
+                let cut: u64 = p - tag_back
+                out.push_bytes(bs[start..cut])
+                start = cut
+                out.push_byte(0x5Cu8) // '\\'
+            } else if hit == 2u8 {
+                let cut: u64 = p - 2u64
+                out.push_bytes(bs[start..cut])
+                start = cut
+                out.push_byte(0x5Cu8) // '\\'
+            }
+            p += 1u64
+            if step == 0u8 {
+                break
+            }
+        }
+    }
+
+    if step == eof_step {
+        let cut: u64 = p - tag_back
+        out.push_bytes(bs[start..cut])
+        start = cut
+        out.push_byte(0x5Cu8)
+    }
+
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+}
+
+priv fn encode_raw_elem_view(text: str, is_style: bool) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let tag_back: u64 = if is_style { 6u64 } else { 7u64 }
+    let eof_step: u8 = if is_style { 7u8 } else { 8u8 }
+
+    let p: u64 = 0u64
+    let step: u8 = 0u8
+    let first_cut: u64 = n
+
+    loop {
+        p = simd_find1(bs, p, n, 0x3Cu8)
+        if p >= n {
+            break
+        }
+        while p < n {
+            let hit: u8 = step_encode_elem(bs[p], is_style, mut step)
+            if hit == 1u8 {
+                first_cut = p - tag_back
+                break
+            } else if hit == 2u8 {
+                first_cut = p - 2u64
+                break
+            }
+            p += 1u64
+            if step == 0u8 {
+                break
+            }
+        }
+        if first_cut < n {
+            break
+        }
+    }
+
+    if first_cut == n && step == eof_step {
+        first_cut = n - tag_back
+    }
+    if first_cut == n {
+        return .Borrowed(text)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4u64)
+    out.push_bytes(bs[0u64..first_cut])
+    out.push_byte(0x5Cu8)
+    let start: u64 = first_cut
+
+    if p < n {
+        p += 1u64
+        step = 0u8
+        loop {
+            p = simd_find1(bs, p, n, 0x3Cu8)
+            if p >= n {
+                break
+            }
+            while p < n {
+                let hit: u8 = step_encode_elem(bs[p], is_style, mut step)
+                if hit == 1u8 {
+                    let cut: u64 = p - tag_back
+                    out.push_bytes(bs[start..cut])
+                    start = cut
+                    out.push_byte(0x5Cu8)
+                } else if hit == 2u8 {
+                    let cut: u64 = p - 2u64
+                    out.push_bytes(bs[start..cut])
+                    start = cut
+                    out.push_byte(0x5Cu8)
+                }
+                p += 1u64
+                if step == 0u8 {
+                    break
+                }
+            }
+        }
+        if step == eof_step {
+            let cut: u64 = p - tag_back
+            out.push_bytes(bs[start..cut])
+            start = cut
+            out.push_byte(0x5Cu8)
+        }
+    }
+
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+    .Owned(out.into_str_lossy())
+}
+
+/// Encode text used in an HTML `<script>` element (`</script>` -> `<\/script>`, `<!--` -> `<\!--`).
+@inline
+pub fn encode_script(text: str) -> EscapedView from { text } {
+    encode_raw_elem_view(text, false)
+}
+
+/// Append `<script>`-escaped text into `out`.
+@inline
+pub fn encode_script_into(text: str, mut out: std.bytes.Bytes) {
+    encode_raw_elem_bytes_into(text, false, mut out)
+}
+
+/// Append `<script>`-escaped bytes into `out`.
+@inline
+pub fn encode_script_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_raw_elem_bytes_into(src, false, mut out)
+}
+
+/// Encode text used in an HTML `<style>` element (`</style>` -> `<\/style>`, `<!--` -> `<\!--`).
+@inline
+pub fn encode_style(text: str) -> EscapedView from { text } {
+    encode_raw_elem_view(text, true)
+}
+
+/// Append `<style>`-escaped text into `out`.
+@inline
+pub fn encode_style_into(text: str, mut out: std.bytes.Bytes) {
+    encode_raw_elem_bytes_into(text, true, mut out)
+}
+
+/// Append `<style>`-escaped bytes into `out`.
+@inline
+pub fn encode_style_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    encode_raw_elem_bytes_into(src, true, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. `<script>` and `<style>` Whole-Element Decoders
+//    (`<\/script>` -> `</script>`, `<\/style>` -> `</style>`, `<\!--` -> `<!--`)
+// ---------------------------------------------------------------------------
+
+/// Advance the `decode_script` / `decode_style` state machine by one byte `b`.
+/// Returns:
+/// - `0`: no unescape (`step` updated)
+/// - `1`: drop `\` at `p - (tag_len + 1)` (`<\/script>` or `<\/style>`)
+/// - `2`: drop `\` at `p - 3` (`<\!--`)
+@inline(always)
+priv fn step_decode_elem(b: u8, is_style: bool, mut step: u8) -> u8 {
+    let s: u8 = step
+    if s == 0u8 {
+        if b == 0x3Cu8 { step = 1u8 }
+        return 0u8
+    }
+    if s == 1u8 {
+        if b == 0x5Cu8 { step = 2u8 } // '\\'
+        else if b == 0x3Cu8 { step = 1u8 }
+        else { step = 0u8 }
+        return 0u8
+    }
+    if s == 2u8 {
+        if b == 0x2Fu8 { step = 3u8 } // '/'
+        else if b == 0x21u8 { step = 10u8 } // '!'
+        else if b == 0x3Cu8 { step = 1u8 }
+        else { step = 0u8 }
+        return 0u8
+    }
+    if s == 10u8 {
+        if b == 0x2Du8 { step = 11u8 }
+        else if b == 0x3Cu8 { step = 1u8 }
+        else { step = 0u8 }
+        return 0u8
+    }
+    if s == 11u8 {
+        if b == 0x2Du8 {
+            step = 0u8
+            return 2u8
+        }
+        step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+        return 0u8
+    }
+    if !is_style {
+        // <\/script> states 3..=9
+        if s == 9u8 {
+            if is_raw_tag_term(b) {
+                step = 0u8
+                return 1u8
+            }
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+            return 0u8
+        }
+        let want: u8 = match s {
+            3u8 => 0x73u8, // 's'
+            4u8 => 0x63u8, // 'c'
+            5u8 => 0x72u8, // 'r'
+            6u8 => 0x69u8, // 'i'
+            7u8 => 0x70u8, // 'p'
+            _ => 0x74u8,   // 't' (s == 8)
+        }
+        if eq_ascii_case(b, want) {
+            step = s + 1u8
+        } else {
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+        }
+        0u8
+    } else {
+        // <\/style> states 3..=8
+        if s == 8u8 {
+            if is_raw_tag_term(b) {
+                step = 0u8
+                return 1u8
+            }
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+            return 0u8
+        }
+        let want: u8 = match s {
+            3u8 => 0x73u8, // 's'
+            4u8 => 0x74u8, // 't'
+            5u8 => 0x79u8, // 'y'
+            6u8 => 0x6Cu8, // 'l'
+            _ => 0x65u8,   // 'e' (s == 7)
+        }
+        if eq_ascii_case(b, want) {
+            step = s + 1u8
+        } else {
+            step = if b == 0x3Cu8 { 1u8 } else { 0u8 }
+        }
+        0u8
+    }
+}
+
+priv fn decode_raw_elem_bytes_into(bs: [u8], is_style: bool, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return
+    }
+    let tag_back: u64 = if is_style { 6u64 } else { 7u64 }
+    let eof_step: u8 = if is_style { 8u8 } else { 9u8 }
+
+    let start: u64 = 0u64
+    let p: u64 = 0u64
+    let step: u8 = 0u8
+
+    loop {
+        p = simd_find1(bs, p, n, 0x3Cu8)
+        if p >= n {
+            break
+        }
+        while p < n {
+            let hit: u8 = step_decode_elem(bs[p], is_style, mut step)
+            if hit == 1u8 {
+                let drop_at: u64 = p - (tag_back + 1u64)
+                out.push_bytes(bs[start..drop_at])
+                start = p - tag_back
+            } else if hit == 2u8 {
+                let drop_at: u64 = p - 3u64
+                out.push_bytes(bs[start..drop_at])
+                start = p - 2u64
+            }
+            p += 1u64
+            if step == 0u8 {
+                break
+            }
+        }
+    }
+
+    if step == eof_step {
+        let drop_at: u64 = p - (tag_back + 1u64)
+        out.push_bytes(bs[start..drop_at])
+        start = p - tag_back
+    }
+
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+}
+
+priv fn decode_raw_elem_view(text: str, is_style: bool) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let tag_back: u64 = if is_style { 6u64 } else { 7u64 }
+    let eof_step: u8 = if is_style { 8u8 } else { 9u8 }
+
+    let p: u64 = 0u64
+    let step: u8 = 0u8
+    let drop_at: u64 = n
+
+    loop {
+        p = simd_find1(bs, p, n, 0x3Cu8)
+        if p >= n {
+            break
+        }
+        while p < n {
+            let hit: u8 = step_decode_elem(bs[p], is_style, mut step)
+            if hit == 1u8 {
+                drop_at = p - (tag_back + 1u64)
+                break
+            } else if hit == 2u8 {
+                drop_at = p - 3u64
+                break
+            }
+            p += 1u64
+            if step == 0u8 {
+                break
+            }
+        }
+        if drop_at < n {
+            break
+        }
+    }
+
+    if drop_at == n && step == eof_step {
+        drop_at = n - (tag_back + 1u64)
+    }
+    if drop_at == n {
+        return .Borrowed(text)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bs[0u64..drop_at])
+    let start: u64 = drop_at + 1u64
+
+    if p < n {
+        p += 1u64
+        step = 0u8
+        loop {
+            p = simd_find1(bs, p, n, 0x3Cu8)
+            if p >= n {
+                break
+            }
+            while p < n {
+                let hit: u8 = step_decode_elem(bs[p], is_style, mut step)
+                if hit == 1u8 {
+                    let da: u64 = p - (tag_back + 1u64)
+                    out.push_bytes(bs[start..da])
+                    start = p - tag_back
+                } else if hit == 2u8 {
+                    let da: u64 = p - 3u64
+                    out.push_bytes(bs[start..da])
+                    start = p - 2u64
+                }
+                p += 1u64
+                if step == 0u8 {
+                    break
+                }
+            }
+        }
+        if step == eof_step {
+            let da: u64 = p - (tag_back + 1u64)
+            out.push_bytes(bs[start..da])
+            start = p - tag_back
+        }
+    }
+
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+    .Owned(out.into_str_lossy())
+}
+
+/// Decode `<script>` element escapes (`<\/script>` -> `</script>`, `<\!--` -> `<!--`).
+@inline
+pub fn decode_script(text: str) -> EscapedView from { text } {
+    decode_raw_elem_view(text, false)
+}
+
+/// Append `<script>`-unescaped text into `out`.
+@inline
+pub fn decode_script_into(text: str, mut out: std.bytes.Bytes) {
+    decode_raw_elem_bytes_into(text, false, mut out)
+}
+
+/// Append `<script>`-unescaped bytes into `out`.
+@inline
+pub fn decode_script_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    decode_raw_elem_bytes_into(src, false, mut out)
+}
+
+/// Decode `<style>` element escapes (`<\/style>` -> `</style>`, `<\!--` -> `<!--`).
+@inline
+pub fn decode_style(text: str) -> EscapedView from { text } {
+    decode_raw_elem_view(text, true)
+}
+
+/// Append `<style>`-unescaped text into `out`.
+@inline
+pub fn decode_style_into(text: str, mut out: std.bytes.Bytes) {
+    decode_raw_elem_bytes_into(text, true, mut out)
+}
+
+/// Append `<style>`-unescaped bytes into `out`.
+@inline
+pub fn decode_style_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    decode_raw_elem_bytes_into(src, true, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Quoted String Content Encoders inside `<script>` and `<style>`
+//    (100% parity with `html-escape 0.3.1` `src/encode/element/quoted.rs`)
+// ---------------------------------------------------------------------------
+
+/// Try to encode an escape starting at `bs[p]`.
+/// Returns `consumed` (`0` = no escape, `1` = ASCII byte, `3` = U+2028/U+2029) and
+/// appends the replacement into `out` when `consumed > 0`.
+@inline
+priv fn push_quoted_elem_escape(
+    bs: [u8],
+    p: u64,
+    css: bool,
+    single: bool,
+    double: bool,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let e: u8 = bs[p]
+    if e == 0x5Cu8 {
+        out.push_str("\\\\")
+        return 1u64
+    }
+    if single && e == 0x27u8 {
+        out.push_str("\\'")
+        return 1u64
+    }
+    if double && e == 0x22u8 {
+        out.push_str("\\\"")
+        return 1u64
+    }
+    if css && e == 0u8 {
+        out.push_str("\u{FFFD}")
+        return 1u64
+    }
+    if e < 32u8 || e == 0x3Cu8 {
+        if css {
+            let seq: [u8; 4] = [
+                0x5Cu8,
+                HEX_UPPER[(e >> 4u8).to_u64()],
+                HEX_UPPER[(e & 0x0Fu8).to_u64()],
+                0x20u8,
+            ]
+            out.push_bytes(seq)
+        } else {
+            let seq: [u8; 4] = [
+                0x5Cu8,
+                0x78u8,
+                HEX_UPPER[(e >> 4u8).to_u64()],
+                HEX_UPPER[(e & 0x0Fu8).to_u64()],
+            ]
+            out.push_bytes(seq)
+        }
+        return 1u64
+    }
+    if !css && e == 0xE2u8 && p + 2u64 < bs.len() && bs[p + 1u64] == 0x80u8 {
+        let b2: u8 = bs[p + 2u64]
+        if b2 == 0xA8u8 {
+            out.push_str("\\u2028")
+            return 3u64
+        }
+        if b2 == 0xA9u8 {
+            out.push_str("\\u2029")
+            return 3u64
+        }
+    }
+    0u64
+}
+
+@inline
+priv fn is_real_quoted_elem_escape(bs: [u8], p: u64, css: bool, single: bool, double: bool) -> bool {
+    let e: u8 = bs[p]
+    if e == 0x5Cu8 || e < 32u8 || e == 0x3Cu8 {
+        return true
+    }
+    if single && e == 0x27u8 {
+        return true
+    }
+    if double && e == 0x22u8 {
+        return true
+    }
+    !css && e == 0xE2u8 && p + 2u64 < bs.len() && bs[p + 1u64] == 0x80u8
+        && (bs[p + 2u64] == 0xA8u8 || bs[p + 2u64] == 0xA9u8)
+}
+
+priv fn encode_quoted_elem_into_impl(
+    bs: [u8],
+    css: bool,
+    single: bool,
+    double: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return
+    }
+    out.reserve(n)
+    let start: u64 = 0u64
+    let p: u64 = 0u64
+    while p < n {
+        let hit: u64 = simd_find_quoted_elem(bs, p, n, css, single, double)
+        if hit >= n {
+            break
+        }
+        if is_real_quoted_elem_escape(bs, hit, css, single, double) {
+            if start < hit {
+                out.push_bytes(bs[start..hit])
+            }
+            let consumed: u64 = push_quoted_elem_escape(bs, hit, css, single, double, mut out)
+            p = hit + consumed
+            start = p
+        } else {
+            p = hit + 1u64
+        }
+    }
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+}
+
+priv fn encode_quoted_elem_view_impl(
+    text: str,
+    css: bool,
+    single: bool,
+    double: bool,
+) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let p: u64 = 0u64
+    let first: u64 = n
+    while p < n {
+        let hit: u64 = simd_find_quoted_elem(bs, p, n, css, single, double)
+        if hit >= n {
+            break
+        }
+        if is_real_quoted_elem_escape(bs, hit, css, single, double) {
+            first = hit
+            break
+        }
+        p = hit + 1u64
+    }
+    if first == n {
+        return .Borrowed(text)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 6u64)
+    if first > 0u64 {
+        out.push_bytes(bs[0u64..first])
+    }
+    let consumed: u64 = push_quoted_elem_escape(bs, first, css, single, double, mut out)
+    encode_quoted_elem_into_impl(bs[first + consumed..n], css, single, double, mut out)
+    .Owned(out.into_str_lossy())
+}
+
+/// Encode raw text for a single-quoted JavaScript string inside `<script>`.
+@inline
+pub fn encode_script_single_quoted_text(text: str) -> EscapedView from { text } {
+    encode_quoted_elem_view_impl(text, false, true, false)
+}
+
+/// Append single-quoted `<script>` string text into `out`.
+@inline
+pub fn encode_script_single_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_quoted_elem_into_impl(text, false, true, false, mut out)
+}
+
+/// Encode raw text for a double-quoted JavaScript string inside `<script>`.
+@inline
+pub fn encode_script_double_quoted_text(text: str) -> EscapedView from { text } {
+    encode_quoted_elem_view_impl(text, false, false, true)
+}
+
+/// Append double-quoted `<script>` string text into `out`.
+@inline
+pub fn encode_script_double_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_quoted_elem_into_impl(text, false, false, true, mut out)
+}
+
+/// Encode raw text for a single- or double-quoted JavaScript string inside `<script>`.
+@inline
+pub fn encode_script_quoted_text(text: str) -> EscapedView from { text } {
+    encode_quoted_elem_view_impl(text, false, true, true)
+}
+
+/// Append quoted `<script>` string text into `out`.
+@inline
+pub fn encode_script_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_quoted_elem_into_impl(text, false, true, true, mut out)
+}
+
+/// Encode raw text for a single-quoted CSS string inside `<style>`.
+@inline
+pub fn encode_style_single_quoted_text(text: str) -> EscapedView from { text } {
+    encode_quoted_elem_view_impl(text, true, true, false)
+}
+
+/// Append single-quoted `<style>` string text into `out`.
+@inline
+pub fn encode_style_single_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_quoted_elem_into_impl(text, true, true, false, mut out)
+}
+
+/// Encode raw text for a double-quoted CSS string inside `<style>`.
+@inline
+pub fn encode_style_double_quoted_text(text: str) -> EscapedView from { text } {
+    encode_quoted_elem_view_impl(text, true, false, true)
+}
+
+/// Append double-quoted `<style>` string text into `out`.
+@inline
+pub fn encode_style_double_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_quoted_elem_into_impl(text, true, false, true, mut out)
+}
+
+/// Encode raw text for a single- or double-quoted CSS string inside `<style>`.
+@inline
+pub fn encode_style_quoted_text(text: str) -> EscapedView from { text } {
+    encode_quoted_elem_view_impl(text, true, true, true)
+}
+
+/// Append quoted `<style>` string text into `out`.
+@inline
+pub fn encode_style_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    encode_quoted_elem_into_impl(text, true, true, true, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Quoted String Content Decoders inside `<script>` and `<style>`
+//    (100% parity with `html-escape 0.3.1` `src/decode/element/quoted.rs`)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn hex_upper_digit(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        b - 0x41u8 + 10u8
+    } else {
+        0xFFu8
+    }
+}
+
+@derive(Copy)
+priv struct QuotedDecodeHit {
+    consumed: u64,
+    scalar: u32,
+}
+
+@inline
+priv fn match_quoted_elem_decode(
+    bs: [u8],
+    p: u64,
+    css: bool,
+    single: bool,
+    double: bool,
+) -> Option<QuotedDecodeHit> {
+    let n: u64 = bs.len()
+    if p + 1u64 >= n {
+        return .None
+    }
+    let e: u8 = bs[p + 1u64]
+    if e == 0x5Cu8 || (single && e == 0x27u8) || (double && e == 0x22u8) {
+        return .Some(QuotedDecodeHit { consumed: 2u64, scalar: e.to_u32() })
+    }
+    // Hex escapes: CSS `\HH ` or JS `\xHH` (strictly uppercase hex digits!)
+    let hex_start: u64 = if css { p + 1u64 } else { p + 2u64 }
+    let hex_ok: bool = if css {
+        p + 3u64 < n && bs[p + 3u64] == 0x20u8
+    } else {
+        e == 0x78u8 && p + 3u64 < n
+    }
+    if hex_ok {
+        let hi: u8 = hex_upper_digit(bs[hex_start])
+        let lo: u8 = hex_upper_digit(bs[hex_start + 1u64])
+        if hi < 16u8 && lo < 16u8 {
+            let val: u8 = (hi << 4u8) | lo
+            if val == 0x3Cu8 || (val < 32u8 && (!css || val != 0u8)) {
+                return .Some(QuotedDecodeHit { consumed: 4u64, scalar: val.to_u32() })
+            }
+        }
+    }
+    // JS \u2028 / \u2029
+    if !css && p + 6u64 <= n && e == 0x75u8 && bs[p + 2u64] == 0x32u8 && bs[p + 3u64] == 0x30u8 && bs[p + 4u64] == 0x32u8 {
+        if bs[p + 5u64] == 0x38u8 {
+            return .Some(QuotedDecodeHit { consumed: 6u64, scalar: 0x2028u32 })
+        }
+        if bs[p + 5u64] == 0x39u8 {
+            return .Some(QuotedDecodeHit { consumed: 6u64, scalar: 0x2029u32 })
+        }
+    }
+    // Legacy `<\!--` and `<\/script>` / `<\/style>` escapes (check original input!)
+    if p > 0u64 && bs[p - 1u64] == 0x3Cu8 {
+        if p + 4u64 <= n && e == 0x21u8 && bs[p + 2u64] == 0x2Du8 && bs[p + 3u64] == 0x2Du8 {
+            return .Some(QuotedDecodeHit { consumed: 2u64, scalar: 0x21u32 })
+        }
+        if e == 0x2Fu8 {
+            let name_start: u64 = p + 2u64
+            let name_len: u64 = if css { 5u64 } else { 6u64 }
+            let name_end: u64 = name_start + name_len
+            if name_end < n && is_raw_tag_term(bs[name_end]) {
+                let name_matches: bool = if css {
+                    std.bytes.eq_ignore_ascii_case(bs, name_start, name_end, "style")
+                } else {
+                    std.bytes.eq_ignore_ascii_case(bs, name_start, name_end, "script")
+                }
+                if name_matches {
+                    return .Some(QuotedDecodeHit { consumed: 2u64, scalar: 0x2Fu32 })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn decode_quoted_elem_into_impl(
+    bs: [u8],
+    css: bool,
+    single: bool,
+    double: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    let p: u64 = 0u64
+    while p < n {
+        let hit: u64 = simd_find1(bs, p, n, 0x5Cu8) // '\\'
+        if hit >= n {
+            break
+        }
+        if match_quoted_elem_decode(bs, hit, css, single, double) is .Some(dec) {
+            if start < hit {
+                out.push_bytes(bs[start..hit])
+            }
+            let _ = out.push_scalar(dec.scalar)
+            p = hit + dec.consumed
+            start = p
+        } else {
+            p = hit + 1u64
+        }
+    }
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+}
+
+priv fn decode_quoted_elem_view_impl(
+    text: str,
+    css: bool,
+    single: bool,
+    double: bool,
+) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let p: u64 = 0u64
+    let first_at: u64 = n
+    let first_dec: QuotedDecodeHit = QuotedDecodeHit { consumed: 0u64, scalar: 0u32 }
+    while p < n {
+        let hit: u64 = simd_find1(bs, p, n, 0x5Cu8)
+        if hit >= n {
+            break
+        }
+        if match_quoted_elem_decode(bs, hit, css, single, double) is .Some(dec) {
+            first_at = hit
+            first_dec = dec
+            break
+        }
+        p = hit + 1u64
+    }
+    if first_at == n {
+        return .Borrowed(text)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    if first_at > 0u64 {
+        out.push_bytes(bs[0u64..first_at])
+    }
+    let _ = out.push_scalar(first_dec.scalar)
+    decode_quoted_elem_into_impl(bs[first_at + first_dec.consumed..n], css, single, double, mut out)
+    .Owned(out.into_str_lossy())
+}
+
+/// Decode content of a single-quoted JavaScript string from `<script>`.
+@inline
+pub fn decode_script_single_quoted_text(text: str) -> EscapedView from { text } {
+    decode_quoted_elem_view_impl(text, false, true, false)
+}
+
+/// Append decoded single-quoted `<script>` string text into `out`.
+@inline
+pub fn decode_script_single_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    decode_quoted_elem_into_impl(text, false, true, false, mut out)
+}
+
+/// Decode content of a double-quoted JavaScript string from `<script>`.
+@inline
+pub fn decode_script_double_quoted_text(text: str) -> EscapedView from { text } {
+    decode_quoted_elem_view_impl(text, false, false, true)
+}
+
+/// Append decoded double-quoted `<script>` string text into `out`.
+@inline
+pub fn decode_script_double_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    decode_quoted_elem_into_impl(text, false, false, true, mut out)
+}
+
+/// Decode content of a single- or double-quoted JavaScript string from `<script>`.
+@inline
+pub fn decode_script_quoted_text(text: str) -> EscapedView from { text } {
+    decode_quoted_elem_view_impl(text, false, true, true)
+}
+
+/// Append decoded quoted `<script>` string text into `out`.
+@inline
+pub fn decode_script_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    decode_quoted_elem_into_impl(text, false, true, true, mut out)
+}
+
+/// Decode content of a single-quoted CSS string from `<style>`.
+@inline
+pub fn decode_style_single_quoted_text(text: str) -> EscapedView from { text } {
+    decode_quoted_elem_view_impl(text, true, true, false)
+}
+
+/// Append decoded single-quoted `<style>` string text into `out`.
+@inline
+pub fn decode_style_single_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    decode_quoted_elem_into_impl(text, true, true, false, mut out)
+}
+
+/// Decode content of a double-quoted CSS string from `<style>`.
+@inline
+pub fn decode_style_double_quoted_text(text: str) -> EscapedView from { text } {
+    decode_quoted_elem_view_impl(text, true, false, true)
+}
+
+/// Append decoded double-quoted `<style>` string text into `out`.
+@inline
+pub fn decode_style_double_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    decode_quoted_elem_into_impl(text, true, false, true, mut out)
+}
+
+/// Decode content of a single- or double-quoted CSS string from `<style>`.
+@inline
+pub fn decode_style_quoted_text(text: str) -> EscapedView from { text } {
+    decode_quoted_elem_view_impl(text, true, true, true)
+}
+
+/// Append decoded quoted `<style>` string text into `out`.
+@inline
+pub fn decode_style_quoted_text_into(text: str, mut out: std.bytes.Bytes) {
+    decode_quoted_elem_into_impl(text, true, true, true, mut out)
+}

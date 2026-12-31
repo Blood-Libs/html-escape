@@ -1,0 +1,395 @@
+/// SIMD-accelerated HTML entity decoder with 100% bit-for-bit semantic parity
+/// against `html-escape 0.3.1` (`src/decode/html_entity/mod.rs`).
+///
+/// Decodes all 2,125 WHATWG HTML5 named character references (in O(1) via static
+/// open-addressing hash table + 6-entry inline fast path) and exact decimal (`&#123;`)
+/// and hexadecimal (`&#x1F600;` / `&#X1f600;`) numeric references ending with `;`.
+///
+/// Matches `html-escape 0.3.1` exactly:
+/// - Invalid Unicode scalar values (surrogates `0xD800..=0xDFFF`, `> 0x10FFFF`),
+///   NUL (`0x00`), and C0 controls other than `\t`, `\n`, `\x0C`, `\r` are left unchanged.
+/// - C1 code points `0x80..=0x9F` are decoded as their direct Unicode scalar values
+///   (for browser-tokenizer Windows-1252 C1 replacements and legacy semicolon-less entities,
+///   use `decode_html_entities_whatwg`).
+namespace html_escape
+
+/// Decoded entity value returned by `find_decoded_entity`.
+@derive(Copy)
+priv enum DecodedVal {
+    /// Static byte slice `[start..end)` inside `ENTITY_VAL_POOL`.
+    PoolSpan { vstart: u64, vend: u64 },
+    /// Single Unicode scalar value (also used for the 6 inline common entities).
+    Scalar(u32),
+}
+
+@derive(Copy)
+priv struct FoundEntity {
+    start: u64,
+    end: u64,
+    val: DecodedVal,
+}
+
+/// Accept only Unicode scalar values and keep only ASCII whitespace in the C0 range,
+/// matching `html-escape 0.3.1::decode::html_entity::decode_character` bit-for-bit.
+@inline(always)
+priv fn decode_strict_scalar(cp: u32) -> Option<u32> {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return .None
+    }
+    if cp <= 0x1Fu32 {
+        if cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Cu32 || cp == 0x0Du32 {
+            return .Some(cp)
+        }
+        return .None
+    }
+    .Some(cp)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_decimal_strict(bs: [u8], start: u64, end: u64) -> Option<u32> {
+    if start >= end {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let d: u32 = (b - 0x30u8).to_u32()
+        // Any value > 0x10FFFF (1_114_111) can never be a valid Unicode scalar.
+        // Because leading zeros keep acc == 0, arbitrary leading zeros are accepted!
+        if acc > 0x10FFFFu32 {
+            return .None
+        }
+        acc = acc * 10u32 + d
+        i += 1u64
+    }
+    decode_strict_scalar(acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hex_val_any_case(b: u8) -> u32 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        (b - 0x30u8).to_u32()
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        (b - 0x41u8 + 10u8).to_u32()
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        (b - 0x61u8 + 10u8).to_u32()
+    } else {
+        0xFFu32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_hex_strict(bs: [u8], start: u64, end: u64) -> Option<u32> {
+    if start >= end {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let d: u32 = hex_val_any_case(bs[i])
+        if d > 15u32 {
+            return .None
+        }
+        if acc > 0x10FFFFu32 {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+        i += 1u64
+    }
+    decode_strict_scalar(acc)
+}
+
+@inline(always)
+priv fn decode_named_val(name: [u8]) -> Option<DecodedVal> {
+    let n: u64 = name.len()
+    if n == 2u64 {
+        let b0: u8 = name[0u64]
+        let b1: u8 = name[1u64]
+        if b1 == 0x74u8 {
+            if b0 == 0x6Cu8 {
+                return .Some(.Scalar(0x3Cu32)) // '<'
+            }
+            if b0 == 0x67u8 {
+                return .Some(.Scalar(0x3Eu32)) // '>'
+            }
+        }
+    } else if n == 3u64 {
+        if name[0u64] == 0x61u8 && name[1u64] == 0x6Du8 && name[2u64] == 0x70u8 {
+            return .Some(.Scalar(0x26u32)) // '&'
+        }
+    } else if n == 4u64 {
+        let w: u32 = std.bytes.load_u32_le(name, 0u64)
+        if w == 0x746F7571u32 { // "quot"
+            return .Some(.Scalar(0x22u32))
+        } else if w == 0x736F7061u32 { // "apos"
+            return .Some(.Scalar(0x27u32))
+        } else if w == 0x7073626Eu32 { // "nbsp"
+            return .Some(.Scalar(0x00A0u32))
+        }
+    }
+    let id: u64 = lookup_named_entity_id(name)
+    if id == ENTITY_NOT_FOUND {
+        return .None
+    }
+    let span: u64 = entity_val_span_unchecked(id)
+    .Some(.PoolSpan { vstart: span >> 32u64, vend: span & 0xFFFFu64 })
+}
+
+/// Find the next valid semicolon-terminated HTML entity at or after `from` in `bs`.
+@inline
+priv fn find_decoded_entity(bs: [u8], from: u64) -> Option<FoundEntity> {
+    let n: u64 = bs.len()
+    let p: u64 = from
+    loop {
+        p = simd_find1(bs, p, n, 0x26u8) // '&'
+        if p >= n {
+            return .None
+        }
+        let entity_start: u64 = p
+        p += 1u64
+        if p >= n {
+            return .None
+        }
+        let b1: u8 = bs[p]
+        if b1 == 0x26u8 { // '&'
+            continue
+        }
+        if b1 == 0x3Bu8 { // ';'
+            p += 1u64
+            continue
+        }
+        if b1 == 0x23u8 { // '#'
+            p += 1u64
+            if p >= n {
+                return .None
+            }
+            let b2: u8 = bs[p]
+            if b2 == 0x26u8 {
+                continue
+            }
+            if b2 == 0x3Bu8 {
+                p += 1u64
+                continue
+            }
+            if b2 == 0x78u8 || b2 == 0x58u8 { // 'x' | 'X'
+                p += 1u64
+                if p >= n {
+                    return .None
+                }
+                let b3: u8 = bs[p]
+                if b3 == 0x26u8 {
+                    continue
+                }
+                if b3 == 0x3Bu8 {
+                    p += 1u64
+                    continue
+                }
+                let hex_start: u64 = p
+                p = simd_find2(bs, p + 1u64, n, 0x26u8, 0x3Bu8)
+                if p >= n {
+                    return .None
+                }
+                if bs[p] == 0x26u8 {
+                    continue
+                }
+                if decode_hex_strict(bs, hex_start, p) is .Some(cp) {
+                    return .Some(FoundEntity { start: entity_start, end: p + 1u64, val: .Scalar(cp) })
+                }
+                p += 1u64
+                continue
+            } else {
+                let dec_start: u64 = p
+                p = simd_find2(bs, p + 1u64, n, 0x26u8, 0x3Bu8)
+                if p >= n {
+                    return .None
+                }
+                if bs[p] == 0x26u8 {
+                    continue
+                }
+                if decode_decimal_strict(bs, dec_start, p) is .Some(cp) {
+                    return .Some(FoundEntity { start: entity_start, end: p + 1u64, val: .Scalar(cp) })
+                }
+                p += 1u64
+                continue
+            }
+        } else {
+            let name_start: u64 = p
+            p = simd_find2(bs, p + 1u64, n, 0x26u8, 0x3Bu8)
+            if p >= n {
+                return .None
+            }
+            if bs[p] == 0x26u8 {
+                continue
+            }
+            if decode_named_val(bs[name_start..p]) is .Some(v) {
+                return .Some(FoundEntity { start: entity_start, end: p + 1u64, val: v })
+            }
+            p += 1u64
+            continue
+        }
+    }
+}
+
+@inline(always)
+priv fn write_decoded_val_into(val: DecodedVal, mut out: std.bytes.Bytes) {
+    match val {
+        .PoolSpan { vstart, vend } => {
+            let pool: [u8] = ENTITY_VAL_POOL
+            out.push_bytes(pool[vstart..vend])
+        },
+        .Scalar(cp) => {
+            let _ = out.push_scalar(cp)
+        },
+    }
+}
+
+@inline
+priv fn write_decoded_val_slice(val: DecodedVal, mut dst: [u8], at: u64) -> u64 fails { WriteError } {
+    match val {
+        .PoolSpan { vstart, vend } => {
+            let pool: [u8] = ENTITY_VAL_POOL
+            copy_slice_checked(mut dst, at, pool[vstart..vend])?
+        },
+        .Scalar(cp) => {
+            if cp < 0x80u32 {
+                if at + 1u64 > dst.len() {
+                    fail .BufferTooSmall { needed: at + 1u64, available: dst.len() }
+                }
+                dst[at] = cp.to_u8()
+                at + 1u64
+            } else if cp < 0x800u32 {
+                if at + 2u64 > dst.len() {
+                    fail .BufferTooSmall { needed: at + 2u64, available: dst.len() }
+                }
+                dst[at] = 0xC0u8 | (cp >> 6u32).to_u8()
+                dst[at + 1u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+                at + 2u64
+            } else if cp < 0x10000u32 {
+                if at + 3u64 > dst.len() {
+                    fail .BufferTooSmall { needed: at + 3u64, available: dst.len() }
+                }
+                dst[at] = 0xE0u8 | (cp >> 12u32).to_u8()
+                dst[at + 1u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+                dst[at + 2u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+                at + 3u64
+            } else {
+                if at + 4u64 > dst.len() {
+                    fail .BufferTooSmall { needed: at + 4u64, available: dst.len() }
+                }
+                dst[at] = 0xF0u8 | (cp >> 18u32).to_u8()
+                dst[at + 1u64] = 0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8()
+                dst[at + 2u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+                dst[at + 3u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+                at + 4u64
+            }
+        },
+    }
+}
+
+@inline
+priv fn append_decoded_from(bs: [u8], first: FoundEntity, mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let ent: FoundEntity = first
+    loop {
+        if start < ent.start {
+            out.push_bytes(bs[start..ent.start])
+        }
+        write_decoded_val_into(ent.val, mut out)
+        start = ent.end
+        if start >= n {
+            break
+        }
+        let .Some(next) = find_decoded_entity(bs, start) else {
+            out.push_bytes(bs[start..n])
+            break
+        }
+        ent = next
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Decoding API (`html-escape 0.3.1` Exact Parity)
+// ---------------------------------------------------------------------------
+
+/// Decode HTML entities in `text`, returning `EscapedView.Borrowed(text)` with
+/// zero heap allocations if no valid entity is present.
+///
+/// Only exact named (all 2,125 WHATWG entities) and numeric (`&#...;`, `&#x...;`,
+/// `&#X...;`) character references ending with `;` are decoded. Invalid Unicode
+/// scalar values, NUL, and C0 controls other than `\t`, `\n`, `\x0C`, `\r` are
+/// left unchanged, matching `html-escape 0.3.1` bit-for-bit.
+pub fn decode_html_entities(text: str) -> EscapedView from { text } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Borrowed(text)
+    }
+    let .Some(first) = find_decoded_entity(bs, 0u64) else {
+        return .Borrowed(text)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    append_decoded_from(bs, first, mut out)
+    .Owned(out.into_str_lossy())
+}
+
+/// Decode HTML entities in `text` and append the result into `out`.
+///
+/// Performs zero heap allocations when `out` already has enough spare capacity.
+@inline
+pub fn decode_html_entities_into(text: str, mut out: std.bytes.Bytes) {
+    decode_html_entities_bytes_into(text, mut out)
+}
+
+/// Decode HTML entities in raw byte slice `src` and append the result into `out`.
+///
+/// Performs zero heap allocations when `out` already has enough spare capacity.
+pub fn decode_html_entities_bytes_into(src: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return
+    }
+    let .Some(first) = find_decoded_entity(src, 0u64) else {
+        out.push_bytes(src)
+        return
+    }
+    append_decoded_from(src, first, mut out)
+}
+
+/// Decode HTML entities in `src` directly into caller-supplied slice `dst`,
+/// returning the number of bytes written (0 heap allocations).
+pub fn decode_html_entities_to_slice(src: [u8], mut dst: [u8]) -> u64 fails { WriteError } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let .Some(first) = find_decoded_entity(src, 0u64) else {
+        return copy_slice_checked(mut dst, 0u64, src)?
+    }
+    let w: u64 = 0u64
+    let start: u64 = 0u64
+    let ent: FoundEntity = first
+    loop {
+        if start < ent.start {
+            w = copy_slice_checked(mut dst, w, src[start..ent.start])?
+        }
+        w = write_decoded_val_slice(ent.val, mut dst, w)?
+        start = ent.end
+        if start >= n {
+            break
+        }
+        let .Some(next) = find_decoded_entity(src, start) else {
+            w = copy_slice_checked(mut dst, w, src[start..n])?
+            break
+        }
+        ent = next
+    }
+    w
+}
