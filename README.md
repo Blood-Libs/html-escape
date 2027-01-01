@@ -1,8 +1,18 @@
 # `html_escape` — Pure Blood SIMD HTML Escaper & Complete WHATWG HTML5 Entity Decoder
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/html-escape@v0.1.0 --name html_escape` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/html-escape/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/html-escape/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/html-escape@v0.1.0 --name html_escape`
+> **Docs & Benchmarks:** [blood-libs.github.io/html-escape/](https://blood-libs.github.io/html-escape/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.500 ms | 0.663 ms | **Blood 1.33× faster** |
+| WASM32 `Oz` gz | 37.1 KiB | 34.1 KiB | +9% |
+| Native ELF / RSS | 211.3 KiB / 1932 KiB | 493.7 KiB / 2544 KiB | -57% ELF |
+| LLVM Tests | 17/17 passed (1.29s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure **Blood `v0.0.26`** context-aware HTML, `<script>`, and `<style>` escaper and complete
 WHATWG HTML5 character reference decoder with 100% semantic parity against
