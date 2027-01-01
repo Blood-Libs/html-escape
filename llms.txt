@@ -1,0 +1,28 @@
+# html-escape (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep SIMD HTML/script/style escaper & 2,125-entity WHATWG HTML5 decoder: 8,192-slot O(1) static HT, u8x32 SIMD scan, 106 legacy entities, @budget(max_heap_allocs: 0) & html-escape 0.3.1 parity
+
+- Version: v0.1.0
+- Package name: html_escape
+- Install: `blood pkg add github:Blood-Libs/html-escape@v0.1.0 --name html_escape`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/html-escape
+- Docs: https://blood-libs.github.io/html-escape/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.500 ms vs Rust 0.663 ms (1.33x Rust/Blood)
+- WASM32: Blood 0.658 ms vs Rust 0.786 ms
+- Native ELF: Blood 211.3 KiB vs Rust 493.7 KiB (-57%)
+- Peak RSS: Blood 1932 KiB vs Rust 2544 KiB (-24%)
+
+## Modules (7 source files, 3686 LOC, 77 pub fn)
+- `decode.blood` (395 LOC, 4 pub fn, 0 pub types)
+- `element.blood` (1006 LOC, 36 pub fn, 0 pub types)
+- `encode.blood` (469 LOC, 28 pub fn, 0 pub types)
+- `simd.blood` (302 LOC, 0 pub fn, 0 pub types)
+- `tables.blood` (251 LOC, 4 pub fn, 5 pub types)
+- `types.blood` (118 LOC, 0 pub fn, 3 pub types)
+- `whatwg.blood` (267 LOC, 5 pub fn, 0 pub types)
